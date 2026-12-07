@@ -217,7 +217,8 @@ detect_accel() {
 }
 
 send_qmp_cmd() {
-    local socket="$1" cmd="$2" lock_file="${socket}.lock"
+    local socket="$1" cmd="$2"
+    local lock_file="${socket}.lock"
     if [[ ! -S "$socket" ]]; then
         echo -e "${ROJO}[!] Socket Unix no activo: $socket${RESET}"
         return 1
