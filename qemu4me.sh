@@ -323,21 +323,36 @@ save_config() { write_default_config; }
 
 detect_ovmf() {
     [[ -n "$OVMF_CODE_PATH" ]] && return 0
-    local code="" c v base
-    for c in /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd \
-             /usr/share/ovmf/x64/OVMF_CODE.fd /usr/share/qemu/OVMF/OVMF_CODE.fd; do
-        [[ -f "$c" ]] && { code="$c"; break; }
+    local code="" vars="" c v base suffix
+    # Pares CODE+VARS (incluye nombres 4m de Arch/Fedora modernos)
+    local pairs=(
+        "/usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+        "/usr/share/edk2/x64/OVMF_CODE.fd:/usr/share/edk2/x64/OVMF_VARS.fd"
+        "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
+        "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+        "/usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd"
+        "/usr/share/edk2/ovmf/OVMF_CODE.4m.fd:/usr/share/edk2/ovmf/OVMF_VARS.4m.fd"
+        "/usr/share/ovmf/x64/OVMF_CODE.4m.fd:/usr/share/ovmf/x64/OVMF_VARS.4m.fd"
+        "/usr/share/ovmf/x64/OVMF_CODE.fd:/usr/share/ovmf/x64/OVMF_VARS.fd"
+        "/usr/share/qemu/OVMF/OVMF_CODE.fd:/usr/share/qemu/OVMF/OVMF_VARS.fd"
+    )
+    local pair
+    for pair in "${pairs[@]}"; do
+        code="${pair%%:*}"; vars="${pair#*:}"
+        if [[ -f "$code" && -f "$vars" ]]; then
+            OVMF_CODE_PATH="$code"
+            OVMF_VARS_PATH="$vars"
+            return 0
+        fi
     done
-    if [[ -n "$code" ]]; then
-        base="${code%OVMF_CODE.fd}"
-        for v in "${base}OVMF_VARS.fd" /usr/share/OVMF/OVMF_VARS.fd \
-                 /usr/share/edk2/ovmf/OVMF_VARS.fd; do
-            [[ -f "$v" ]] && { OVMF_CODE_PATH="$code"; OVMF_VARS_PATH="$v"; return 0; }
-        done
-        OVMF_CODE_PATH="$code"
-        return 0
-    fi
-    for c in /usr/share/ovmf/OVMF.fd /usr/share/ovmf/x64/OVMF.fd /usr/share/qemu/OVMF.fd; do
+    # Firmware unificado (un solo .fd)
+    for c in /usr/share/ovmf/OVMF.fd /usr/share/ovmf/x64/OVMF.fd /usr/share/ovmf/x64/OVMF.4m.fd \
+             /usr/share/edk2/x64/OVMF.fd /usr/share/edk2/x64/OVMF.4m.fd /usr/share/qemu/OVMF.fd; do
+        [[ -f "$c" ]] && { OVMF_CODE_PATH="$c"; OVMF_VARS_PATH=""; return 0; }
+    done
+    # Último recurso: CODE sin VARS emparejado
+    for c in /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/OVMF/OVMF_CODE.fd \
+             /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/ovmf/x64/OVMF_CODE.fd; do
         [[ -f "$c" ]] && { OVMF_CODE_PATH="$c"; OVMF_VARS_PATH=""; return 0; }
     done
     return 1
@@ -431,7 +446,7 @@ detect_distro() {
 install_packages() {
     local list=("$@") missing=() pkg
     [ ${#list[@]} -eq 0 ] && return 0
-    case "$DISTRO" in
+    case "${DISTRO:-unknown}" in
         arch)   for pkg in "${list[@]}"; do pacman -Qi "$pkg" &>/dev/null || missing+=("$pkg"); done
                 [ ${#missing[@]} -gt 0 ] && sudo pacman -S --needed --noconfirm "${missing[@]}" ;;
         fedora) for pkg in "${list[@]}"; do rpm -q "$pkg" &>/dev/null || missing+=("$pkg"); done
@@ -444,7 +459,7 @@ install_packages() {
 check_base_dependencies() {
     detect_distro
     echo -e "${AZUL_BRILLANTE}[+] Comprobando dependencias base...${RESET}"
-    case "$DISTRO" in
+    case "${DISTRO:-unknown}" in
         arch)   install_packages qemu-desktop fzf gawk tar iproute2 openbsd-netcat socat xclip ;;
         fedora) install_packages qemu-kvm fzf gawk tar iproute nc socat xclip ;;
         debian) install_packages qemu-system-x86 fzf gawk tar iproute2 netcat-openbsd socat xclip ;;
@@ -535,8 +550,8 @@ ensure_optional_deps() {
         uefi)
             if ! detect_ovmf; then
                 echo -e "${AMARILLO}[!] OVMF no encontrado; se instalará.${RESET}"
-                case "$DISTRO" in
-                    arch)   install_packages ovmf ;;
+                case "${DISTRO:-unknown}" in
+                    arch)   install_packages edk2-ovmf ;;
                     fedora) install_packages edk2-ovmf ;;
                     debian) install_packages ovmf ;;
                 esac
@@ -545,7 +560,7 @@ ensure_optional_deps() {
             ;;
         tpm)
             if ! command -v swtpm &>/dev/null; then
-                case "$DISTRO" in
+                case "${DISTRO:-unknown}" in
                     arch)   install_packages swtpm swtpm-tools ;;
                     fedora) install_packages swtpm swtpm-tools ;;
                     debian) install_packages swtpm swtpm-tools ;;
@@ -580,16 +595,18 @@ get_vm_ip_address() {
 setup_lan_bridge() {
     local name="$1" iface gw ipcidr br="br4me" tap
     iface=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-    [[ -z "$iface" ]] && { echo -e "${ROJO}[!] No se detectó interfaz física activa.${RESET}"; return 1; }
-    echo -e "${ROJO_BRILLANTE}⚠️  MODO AVANZADO: PUENTE A RED FÍSICA${RESET}"
-    echo -e "${AMARILLO}  La VM obtendrá una IP real de tu router y será visible/accesible desde otros equipos.${RESET}"
-    echo -e "${AMARILLO}  Requiere sudo, puede interrumpir la red del host unos segundos y no funciona con Wi-Fi.${RESET}"
-    echo -e "${CIAN}  Interfaz detectada: $iface | Bridge: $br${RESET}"
+    [[ -z "$iface" ]] && { echo -e "${ROJO}[!] No se detectó interfaz física activa.${RESET}" >&2; return 1; }
+    {
+        echo -e "${ROJO_BRILLANTE}⚠️  MODO AVANZADO: PUENTE A RED FÍSICA${RESET}"
+        echo -e "${AMARILLO}  La VM obtendrá una IP real de tu router y será visible/accesible desde otros equipos.${RESET}"
+        echo -e "${AMARILLO}  Requiere sudo, puede interrumpir la red del host unos segundos y no funciona con Wi-Fi.${RESET}"
+        echo -e "${CIAN}  Interfaz detectada: $iface | Bridge: $br${RESET}"
+    } >&2
     confirm_action "¿Entiendes el riesgo y deseas continuar?" "No" || return 1
 
     ipcidr=$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{print $4}' | head -n1)
     gw=$(ip route 2>/dev/null | awk '/default/ {print $3; exit}')
-    [[ -z "$ipcidr" || -z "$gw" ]] && { echo -e "${ROJO}[!] No se pudo leer IP/gateway de $iface.${RESET}"; return 1; }
+    [[ -z "$ipcidr" || -z "$gw" ]] && { echo -e "${ROJO}[!] No se pudo leer IP/gateway de $iface.${RESET}" >&2; return 1; }
     tap="tap-${name:0:9}"
 
     printf 'IFACE=%s\nIP=%s\nGW=%s\nBR=%s\nTAP=%s\n' "$iface" "$ipcidr" "$gw" "$br" "$tap" > "$NET_BACKUP_DIR/$name.env"
@@ -603,7 +620,7 @@ setup_lan_bridge() {
     sudo ip tuntap add dev "$tap" mode tap user "$REAL_USER" 2>/dev/null || true
     sudo ip link set "$tap" master "$br"
     sudo ip link set "$tap" up
-    echo -e "${VERDE}[✓] Tap '$tap' conectado a '$br' (IP del host: $ipcidr).${RESET}"
+    echo -e "${VERDE}[✓] Tap '$tap' conectado a '$br' (IP del host: $ipcidr).${RESET}" >&2
     echo "$tap"
 }
 
@@ -721,7 +738,7 @@ generate_vm_script() {
     case "${META[DISPLAY]}" in
         vnc)  display_opt="-vnc 127.0.0.1:1" ;;
         none) display_opt="-display none" ;;
-        *)    display_opt="-display default" ;;
+        *)    display_opt="-display sdl,show-cursor=on" ;;
     esac
 
     # La aceleración se decide al GENERAR el script, no se hereda para siempre:
@@ -834,6 +851,8 @@ generate_vm_script() {
     fi
 
     local mon="$QMP_DIR/${name}-monitor.sock" qmp="$QMP_DIR/${name}-qmp.sock" i total
+    ARGS+=("-usb")
+    ARGS+=("-device usb-tablet")
     ARGS+=("-monitor unix:\"$mon\",server,nowait")
     ARGS+=("-qmp unix:\"$qmp\",server,nowait")
     ARGS+=("-vga ${META[VGA]:-std}")
@@ -855,7 +874,7 @@ for arg in "\$@"; do
     case \$arg in
         --vnc) DISPLAY_OPT="-vnc 127.0.0.1:1" ;;
         --headless) DISPLAY_OPT="-display none" ;;
-        --gui) DISPLAY_OPT="-display default" ;;
+        --gui) DISPLAY_OPT="-display sdl,show-cursor=on" ;;
         --snapshot|--sandbox) SNAPSHOT_OPT="-snapshot" ;;
     esac
 done
@@ -956,7 +975,7 @@ select_profile() {
         --prompt="Perfil de la VM: " \
         --preview='case {} in
             *General*) echo -e "MODO GENERAL (uso normal):\n - Instala cualquier ISO (Linux/Windows) como un equipo corriente.\n - Red NAT por defecto: la VM tiene internet, pero el host NO puede\n   escanearla salvo que reenvíes puertos (y entonces solo esos puertos).\n - UEFI/TPM/VirtIO disponibles; expulsa el ISO tras instalar.\n - Elige este perfil si quieres un desktop/servidor funcional." ;;
-            *Laboratorio*) echo -e "MODO LABORATORIO (PENTEST):\n - Red virbr0 aislada: DHCP, las VMs se ven entre sí y el host puede\n   alcanzarlas por IP -> puedes hacer nmap/SSH desde tu ordenador.\n - NO se exponen a tu LAN física (a menos que elijas 'Puente a LAN').\n - Sandbox (-snapshot), PCAP nativa, memory dump, QMP y SSH rápido.\n - BIOS por defecto, pensado para invitados vulnerables antiguos.\n - Es solo una etiqueta por VM: luego se puede cambiar." ;;
+            *Laboratorio*) echo -e "MODO LABORATORIO (PENTEST):\n - Red virbr0 aislada: DHCP, las VMs se ven entre sí y el host puede\n   alcanzarlas por IP -> puedes hacer nmap/SSH desde tu ordenador.\n - NO se exponen a tu LAN física (a menos que elijas \"Puente a LAN\").\n - Sandbox (-snapshot), PCAP nativa, memory dump, QMP y SSH rápido.\n - BIOS por defecto, pensado para invitados vulnerables antiguos.\n - Es solo una etiqueta por VM: luego se puede cambiar." ;;
         esac' --preview-window=right:55%:wrap
 }
 
@@ -1199,6 +1218,7 @@ create_vm() {
             convert_ova "$preset" "$name" || { read -rp "Presiona Enter..."; return; }
             ;;
         *)
+            local disk_ready="no"
             if [[ -n "$preset_iso" ]]; then
                 iso="$preset_iso"
             else
@@ -1210,15 +1230,19 @@ create_vm() {
             elif [[ "$iso" == *.ova ]]; then
                 convert_ova "$iso" "$name" || { read -rp "Presiona Enter..."; return; }
                 iso=""
+                disk_ready="yes"
             else
                 ISO_PATH="$iso"; image_attached="yes"
             fi
-            if [[ -z "$iso" || "$image_attached" == "yes" ]]; then
+            if [[ "$disk_ready" == "no" ]]; then
                 disk_size=$(select_disk_size)
                 req=$(( disk_size * 1073741824 ))
                 check_free_space "$VM_STORAGE_DIR" "$req" || { read -rp "Presiona Enter..."; return; }
                 echo -e "${AZUL_BRILLANTE}[+] Creando disco QCOW2...${RESET}"
-                qemu-img create -f qcow2 "$VM_STORAGE_DIR/$name.qcow2" "${disk_size}G"
+                if ! qemu-img create -f qcow2 "$VM_STORAGE_DIR/$name.qcow2" "${disk_size}G"; then
+                    echo -e "${ROJO}[!] No se pudo crear el disco.${RESET}"
+                    read -rp "Presiona Enter..."; return
+                fi
             fi
             ;;
     esac
