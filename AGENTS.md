@@ -29,4 +29,6 @@
 - Arrancan con `setsid nohup`; logs en `~/.config/qemu4me/<vm>.log`; estado por `pgrep -f "qemu-system-x86_64.*-name <vm>"`.
 
 ## Estado actual
-- Versión `v 4.0`: `README.md` documenta perfiles, tabla de red y laboratorio. En caso de duda entre docs y código, manda el código.
+- Versión `v 4.1`: `README.md` documenta perfiles, tabla de red, laboratorio, aceleración y acceso seguro. En caso de duda entre docs y código, manda el código.
+- `META_KEYS` incluye `ACCEL_MODE` (`auto|kvm|tcg`), `CPU_MODEL` (`host|qemu64`), `VGA` (`std|qxl|virtio`) y `SSH_USER`. La aceleración se decide al regenerar el `.sh`, no se hereda del `.conf`.
+- `hostfwd` se genera en `127.0.0.1` salvo `IP:host:guest` explícito; VNC usa `127.0.0.1:1`. `check_base_dependencies` añade al usuario real al grupo `kvm`.

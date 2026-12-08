@@ -2,7 +2,7 @@
 
 # ⚡ QEMU4ME - Gestor de VMs para Linux
 
-[![Version](https://img.shields.io/badge/version-4.0-blue)](https://github.com/DanSanMar/qemu4me)
+[![Version](https://img.shields.io/badge/version-4.1-blue)](https://github.com/DanSanMar/qemu4me)
 ![License](https://img.shields.io/badge/license-GPLv3-blue)
 [![Platform](https://img.shields.io/badge/platform-Linux-orange)](https://www.linux.org/)
 [![Shell](https://img.shields.io/badge/shell-bash-4EAA25?logo=gnubash&logoColor=white)](https://www.gnu.org/software/bash/)
@@ -23,6 +23,13 @@ QEMU4ME es un gestor en Bash puro que usa QEMU directamente. Desde la versión 4
 - **Laboratorio (Pentest)**: el mismo motor, pero con red `virbr0` aislada, MAC aleatoria, arranque Sandbox, captura PCAP, memory dump y acceso SSH rápido.
 
 Todo se hace desde una TUI con `fzf` y previews en vivo. Las funciones de pentesting siguen disponibles; ahora están agrupadas en su propio menú.
+
+### 🆕 Novedades en v4.1
+
+- **Arreglado el modo TCG involuntario**: `lsmod | grep -q` fallaba por `pipefail` (SIGPIPE) y hacía que las VMs se crearan en emulación por software. Ahora KVM se detecta por `/dev/kvm` y se reevalúa al regenerar el script.
+- **Aceleración controlable**: `Auto / KVM / TCG` y modelo de CPU `host / qemu64` en *Editar Recursos*.
+- **Acceso local más seguro**: `hostfwd` enlazado a `127.0.0.1` y VNC a `127.0.0.1:5901`; usuario SSH configurable por VM.
+- **Laboratorio más claro**: comandos `nmap`/SSH con la IP detectada en *Acceso Rápido*, guía de red y previews explicados en todas las opciones.
 
 ---
 
@@ -102,19 +109,32 @@ El perfil es una etiqueta por VM, visible en la cabecera del menú de gestión, 
 
 ## 🌐 Modos de red (el selector lo explica todo)
 
-| Modo | ¿Internet? | Host → VM | VM ↔ VM | ¿Visible en tu LAN? | Por defecto en |
-|---|---|---|---|---|---|
-| **NAT (QEMU)** | ✅ a través del host | ❌ salvo reenvío `hostfwd` (ej. `2222:22` → SSH) | ❌ cada VM tiene su propia NAT | ❌ | General |
-| **Bridge `virbr0`** | ✅ vía NAT del host | ✅ DHCP `192.168.122.x`, host en `.1` | ✅ mismo segmento aislado | ❌ | Laboratorio |
-| **Sin red** | ❌ | ❌ | ❌ | ❌ | Eligible en ambos |
-| **⚠️ Puente a LAN física** | ✅ IP real del router | ✅ | ✅ | ✅ **sí, para otros equipos** | Avanzado, bajo confirmación |
+| Modo | ¿Internet? | Host → VM | `nmap` desde el host | VM ↔ VM | ¿Visible en tu LAN? | Por defecto en |
+|---|---|---|---|---|---|---|
+| **NAT (QEMU)** | ✅ a través del host | ❌ salvo reenvío `hostfwd` | ❌ solo puertos reenviados | ❌ cada VM tiene su propia NAT | ❌ | General |
+| **Bridge `virbr0`** | ✅ vía NAT del host | ✅ DHCP `192.168.122.x`, host en `.1` | ✅ libre sobre la IP de la VM | ✅ mismo segmento aislado | ❌ | Laboratorio |
+| **Sin red** | ❌ | ❌ | ❌ | ❌ | ❌ | Elegible en ambos |
+| **⚠️ Puente a LAN física** | ✅ IP real del router | ✅ | ✅ | ✅ | ✅ **sí, para otros equipos** | Avanzado, bajo confirmación |
 
 Detalles importantes:
 
-- En **NAT** la VM alcanza al host por la puerta `10.0.2.2`; el host solo entra a la VM por los puertos que reenvíes. QEMU4ME genera el `hostfwd` y el menú **Acceso Rápido** copia el comando SSH con el puerto correcto.
-- En **virbr0** la IP se obtiene por DHCP de libvirt; el gestor la muestra en la cabecera. Es el modo pensado para que una VM ataque a otra sin tocar tu red real.
-- En **Sin red** (`-net none`) no hay conectividad alguna: aislamiento total.
+- En **NAT** la VM alcanza al host por la puerta `10.0.2.2`; el host solo entra por los puertos reenviados. El reenvío se enlaza a **`127.0.0.1`**, no a `0.0.0.0`: nadie de tu LAN puede usarlo. Formato `host:guest` (ej. `2222:22`); para exponerlo a la LAN escribe `0.0.0.0:2222:22`.
+- En **virbr0** la IP se obtiene por DHCP de libvirt; el gestor la muestra en la cabecera. Es el modo pensado para escanear desde el host y que una VM ataque a otra sin tocar tu red real.
+- En **Sin red** (`-net none`) no hay conectividad alguna: aislamiento total, solo consola.
 - El **puente a red física** crea un bridge `br4me` y un tap por VM. Avisa del riesgo, pide confirmación, guarda la configuración original y ofrece **Restaurar red del host** en Configuración. No funciona con Wi-Fi y puede cortar la red unos segundos.
+
+### Acceso seguro desde el host (nmap / SSH)
+
+Con red **Bridge**, desde **Acceso Rápido** se copian comandos ya resueltos con la IP detectada:
+
+```bash
+nmap -sV 192.168.122.x          # servicios y versiones de la víctima
+nmap -sV -sC 192.168.122.x      # + scripts por defecto
+nmap -sV 192.168.122.0/24       # todo el laboratorio
+ssh <usuario>@192.168.122.x     # usuario configurable en Editar Recursos
+```
+
+En NAT solo existen los comandos sobre `127.0.0.1` y el puerto reenviado. El menú **Modo Laboratorio → Guía: red y acceso seguro** explica todas las opciones antes de elegir. VNC escucha en `127.0.0.1:5901` (nunca en todas las interfaces).
 
 ---
 
@@ -157,7 +177,7 @@ Cada VM tiene su submenú:
 | 🟢 Arrancar (GUI / VNC / Headless) | Modos de pantalla; Sandbox descarta cambios al apagar |
 | 💽 Adjuntar / Expulsar ISO | Cambia la ISO de arranque o la expulsa tras instalar |
 | 💾 Adjuntar Discos/ISOs | Discos secundarios y unidades adicionales |
-| ⚙️ Editar Recursos | RAM, CPU, firmware, TPM, controladora, red, `hostfwd`, pantalla, PCAP y notas |
+| ⚙️ Editar Recursos | RAM/vCPUs, firmware, TPM, controladora, VGA, red, `hostfwd`, pantalla, PCAP, aceleración/CPU y notas |
 | 🔗 Acceso Rápido | Copia comandos SSH (con el puerto reenviado) y ejecución al portapapeles |
 | 🎛️ Control QMP | Pausa, reanuda, reinicia, memory dump, apagado limpio y consola |
 | 📸 Snapshots | Crear, listar, restaurar y eliminar instantáneas QCOW2 |
@@ -180,6 +200,16 @@ Accesible desde la opción 6 del menú principal y desde el submenú de cada VM:
 - **Acceso Rápido SSH** y **Control QMP**: pausa, reset, consola y apagado.
 
 Ejemplo: crear dos VMs de laboratorio, arrancar la víctima en Sandbox y escanearla desde la otra VM de la red `virbr0`, sin exponer nada a tu LAN.
+
+### Aceleración y CPU (KVM / TCG)
+
+En **Editar Recursos → Aceleración** puedes elegir:
+
+- **Auto** (por defecto): usa KVM si `/dev/kvm` es accesible; si no, TCG. La decisión se toma al regenerar el script, así que una VM creada en TCG pasa a KVM cuando se corrige el acceso.
+- **KVM**: rendimiento casi nativo. Con `CPU=host` se expone la CPU real y el bit KVM; con `CPU=qemu64` se mantiene KVM pero se presenta una CPU genérica (más compatible y menos identificable por anti-VM).
+- **TCG**: emulación por software, ~10-30× más lenta, pero no expone KVM. Útil solo para análisis anti-VM o depuración del emulador.
+
+El arranque añade el usuario real al grupo `kvm` y da acceso inmediato a `/dev/kvm` (el grupo se aplica tras reiniciar sesión). Sandbox, PCAP, memory dump y QMP funcionan igual con KVM que con TCG.
 
 ---
 
@@ -270,7 +300,8 @@ También puedes editar directamente `vms/<vm>.sh`, pero cualquier cambio desde e
 ## 🛡️ Seguridad
 
 - `umask 077` en los scripts de VM; permisos `700` en `qmp/`, `pids/` y `tpm/`.
-- `hostfwd` solo expone los puertos que tú indicas; por defecto NAT no expone nada al exterior.
+- `hostfwd` solo expone los puertos que tú indicas y se enlaza a `127.0.0.1`: NAT no expone nada a tu LAN salvo que escribas `0.0.0.0:host:guest`.
+- VNC se enlaza a `127.0.0.1:5901` (sin contraseña, pero inaccesible desde otros equipos).
 - `virbr0` mantiene el laboratorio separado de tu red física.
 - El modo de red física avisa, pide confirmación y permite restaurar la red del host.
 - Sockets de monitor protegidos con `flock`.

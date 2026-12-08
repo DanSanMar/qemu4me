@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # ==============================================================================
-#  qemu4me v4.0 - Gestor de máquinas virtuales QEMU nativo
+#  qemu4me v4.1 - Gestor de máquinas virtuales QEMU nativo
 #  Perfiles: General (ISO corriente) y Laboratorio (Pentest)
 # ==============================================================================
 
@@ -19,13 +19,13 @@ TPM_DIR="$CONFIG_DIR/tpm"
 NET_BACKUP_DIR="$CONFIG_DIR/net-backup"
 CONF_FILE="$CONFIG_DIR/config.conf"
 
-VER="v 4.0"
+VER="v 4.1"
 TMP_OVA_DIR=""
 
 declare -A META
 META_KEYS=(NAME PROFILE GUEST_OS FIRMWARE TPM DISK_CTRL NETWORK MAC HOSTFWD
            ISO_PATH ISO_ATTACHED VIRTIO_ISO DISPLAY RAM CPUS DISK_SIZE ACCEL
-           CREATED NOTES EXTRA_DISKS EXTRA_ISOS PCAP TAP_IFACE)
+           ACCEL_MODE CPU_MODEL VGA SSH_USER CREATED NOTES EXTRA_DISKS EXTRA_ISOS PCAP TAP_IFACE)
 
 # Valores por defecto (sobrescritos por config.conf)
 ISO_DIRS_CUSTOM=""
@@ -165,6 +165,22 @@ confirm_action() {
     [[ "$choice" == "Sí" ]]
 }
 
+tpm_help_text() {
+    cat <<'EOF'
+🔐 TPM 2.0 (swtpm)
+
+  QUÉ ES
+  Un chip de seguridad emulado por software (proceso swtpm aparte).
+
+  CUÁNDO SÍ
+  Windows 11, BitLocker o aplicaciones que exigen TPM.
+
+  CUÁNDO NO
+  Laboratorio con invitados antiguos: no aporta nada y añade un proceso.
+  Puedes activarlo/desactivarlo después en Editar Recursos.
+EOF
+}
+
 pcap_help_text() {
     cat <<'EOF'
 📡 CAPTURA PCAP NATIVA (QEMU filter-dump)
@@ -208,12 +224,23 @@ check_free_space() {
     return 0
 }
 
+kvm_available() { [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; }
+
 detect_accel() {
-    if [[ -r /dev/kvm && -w /dev/kvm ]] && lsmod 2>/dev/null | grep -q kvm; then
+    # OJO: no usar 'lsmod | grep -q kvm' bajo pipefail. grep -q cierra el pipe
+    # y lsmod recibe SIGPIPE (141), por lo que la condición falla aunque KVM
+    # esté disponible (causa real de VMs creadas en modo TCG).
+    if kvm_available; then
         echo "-enable-kvm -cpu host,kvm=on"
     else
         echo "-accel tcg,thread=multi -cpu qemu64"
     fi
+}
+
+warn_tcg() {
+    kvm_available && return 0
+    echo -e "${AMARILLO}[!] /dev/kvm no accesible: esta VM usará TCG (emulación por software, muy lenta).${RESET}"
+    echo -e "${AMARILLO}    Añade tu usuario al grupo 'kvm' y vuelve a iniciar sesión.${RESET}"
 }
 
 send_qmp_cmd() {
@@ -279,7 +306,7 @@ load_config() {
 
 write_default_config() {
     cat > "$CONF_FILE" <<EOF
-# qemu4me v4.0 - KEY=valor. ISO_DIRS separada por ':'.
+# qemu4me v4.1 - KEY=valor. ISO_DIRS separada por ':'.
 ISO_DIRS="$ISO_DIRS_CUSTOM"
 DEFAULT_RAM=$DEFAULT_RAM
 DEFAULT_CPUS=$DEFAULT_CPUS
@@ -423,7 +450,7 @@ check_base_dependencies() {
         debian) install_packages qemu-system-x86 fzf gawk tar iproute2 netcat-openbsd socat xclip ;;
     esac
 
-    if ! lsmod 2>/dev/null | grep -q "^tun"; then
+    if ! grep -qw tun /proc/modules 2>/dev/null; then
         echo -e "${AZUL_BRILLANTE}[+] Cargando módulo 'tun'...${RESET}"
         sudo modprobe tun 2>/dev/null || true
     fi
@@ -435,10 +462,25 @@ check_base_dependencies() {
     if [[ -d /etc/modules-load.d && ! -f /etc/modules-load.d/qemu4me-tun.conf ]]; then
         echo "tun" | sudo tee /etc/modules-load.d/qemu4me-tun.conf >/dev/null 2>&1 || true
     fi
-    if ! lsmod 2>/dev/null | grep -q kvm; then
+    if ! grep -qw kvm /proc/modules 2>/dev/null; then
         sudo modprobe kvm 2>/dev/null || true
         sudo modprobe kvm_intel 2>/dev/null || sudo modprobe kvm_amd 2>/dev/null || true
     fi
+
+    # KVM no sirve de nada si el usuario real no puede abrir /dev/kvm.
+    # El grupo es persistente (tras relogin); el chmod da acceso inmediato.
+    if [[ -n "${REAL_USER:-}" && "$REAL_USER" != "root" ]] && getent group kvm >/dev/null 2>&1; then
+        local real_groups
+        real_groups=$(id -nG "$REAL_USER" 2>/dev/null)
+        if [[ " $real_groups " != *" kvm "* ]]; then
+            echo -e "${AZUL_BRILLANTE}[+] Añadiendo '$REAL_USER' al grupo 'kvm'...${RESET}"
+            sudo usermod -aG kvm "$REAL_USER" 2>/dev/null || true
+        fi
+        if [[ -c /dev/kvm && ! -w /dev/kvm ]]; then
+            sudo chmod 0666 /dev/kvm 2>/dev/null || true
+        fi
+    fi
+    kvm_available || warn_tcg
 
     if [[ ! -f /etc/qemu/bridge.conf ]]; then
         sudo mkdir -p /etc/qemu
@@ -618,7 +660,9 @@ migrate_meta_from_script() {
         [ISO_PATH]="$iso" [ISO_ATTACHED]="$([[ -n "$iso" ]] && echo yes || echo no)"
         [VIRTIO_ISO]="no" [DISPLAY]="$display" [RAM]="${ram:-$DEFAULT_RAM}"
         [CPUS]="${cpus:-$DEFAULT_CPUS}" [DISK_SIZE]="20"
-        [ACCEL]="${accel:--enable-kvm -cpu host,kvm=on}" [CREATED]="$(date +%F)"
+        [ACCEL]="${accel:--enable-kvm -cpu host,kvm=on}"
+        [ACCEL_MODE]="auto" [CPU_MODEL]="host" [VGA]="std" [SSH_USER]="user"
+        [CREATED]="$(date +%F)"
         [NOTES]="" [EXTRA_DISKS]="" [EXTRA_ISOS]="" [PCAP]="no" [TAP_IFACE]=""
     )
     save_vm_meta
@@ -642,6 +686,19 @@ load_vm_meta() {
     [[ -n "${META[RAM]}" ]] || META[RAM]="$DEFAULT_RAM"
     [[ -n "${META[CPUS]}" ]] || META[CPUS]="$DEFAULT_CPUS"
     [[ -n "${META[DISPLAY]}" ]] || META[DISPLAY]="default"
+    [[ -n "${META[VGA]}" ]] || META[VGA]="std"
+    [[ -n "${META[SSH_USER]}" ]] || META[SSH_USER]="user"
+    # Metadatos antiguos: ACCEL guardaba la línea completa. Un TCG heredado
+    # se trata como 'auto' para que pase a KVM en cuanto esté disponible.
+    if [[ -z "${META[ACCEL_MODE]}" ]]; then
+        case "${META[ACCEL]:-}" in
+            *enable-kvm*) META[ACCEL_MODE]="kvm" ;;
+            *)            META[ACCEL_MODE]="auto" ;;
+        esac
+    fi
+    if [[ -z "${META[CPU_MODEL]}" ]]; then
+        if [[ "${META[ACCEL]:-}" == *qemu64* ]]; then META[CPU_MODEL]="qemu64"; else META[CPU_MODEL]="host"; fi
+    fi
     [[ -n "${META[ACCEL]}" ]] || META[ACCEL]="$(detect_accel)"
     [[ -n "${META[MAC]}" ]] || META[MAC]="$(generate_mac)"
     return 0
@@ -656,19 +713,39 @@ save_vm_meta() {
 # Generador único de scripts de arranque
 # ==============================================================================
 generate_vm_script() {
-    local name="$1" idx=0 display_opt helper
+    local name="$1" idx=0 display_opt helper accel_opt cpu_model cpu_line mode
     local script="$VM_CONFIG_DIR/$name.sh"
-    local -a ARGS=() PRE=() eds=() eis=() fwr=() tmp
+    local -a ARGS=() PRE=() eds=() eis=() fwr=() tmp parts=()
     load_vm_meta "$name" || return 1
 
     case "${META[DISPLAY]}" in
-        vnc)  display_opt="-vnc :1" ;;
+        vnc)  display_opt="-vnc 127.0.0.1:1" ;;
         none) display_opt="-display none" ;;
         *)    display_opt="-display default" ;;
     esac
 
+    # La aceleración se decide al GENERAR el script, no se hereda para siempre:
+    # una VM creada sin /dev/kvm pasa a KVM en cuanto el usuario tenga acceso.
+    mode="${META[ACCEL_MODE]:-auto}"
+    case "$mode" in
+        kvm) accel_opt="-enable-kvm"; cpu_model="${META[CPU_MODEL]:-host}" ;;
+        tcg) accel_opt="-accel tcg,thread=multi"; cpu_model="${META[CPU_MODEL]:-qemu64}" ;;
+        *)   if kvm_available; then
+                 accel_opt="-enable-kvm"; cpu_model="${META[CPU_MODEL]:-host}"
+             else
+                 accel_opt="-accel tcg,thread=multi"; cpu_model="qemu64"
+             fi ;;
+    esac
+    if [[ "$accel_opt" == "-enable-kvm" && "$cpu_model" == "host" ]]; then
+        cpu_line="-cpu host,kvm=on"
+    else
+        cpu_line="-cpu $cpu_model"
+    fi
+    [[ "$accel_opt" == *tcg* ]] && warn_tcg
+
     ARGS+=("-name \"$name\"")
-    ARGS+=("${META[ACCEL]:--enable-kvm -cpu host,kvm=on}")
+    ARGS+=("$accel_opt")
+    ARGS+=("$cpu_line")
     ARGS+=("-smp ${META[CPUS]}")
     ARGS+=("-m ${META[RAM]}")
     ARGS+=("-device virtio-balloon-pci,id=balloon0")
@@ -729,7 +806,13 @@ generate_vm_script() {
             IFS=',' read -ra fwr <<< "${META[HOSTFWD]}"
             for rule in "${fwr[@]}"; do
                 [[ -z "$rule" ]] && continue
-                fw+=",hostfwd=tcp::${rule/:/-:}"
+                parts=(); IFS=':' read -ra parts <<< "$rule"
+                if (( ${#parts[@]} >= 3 )); then
+                    fw+=",hostfwd=tcp:${parts[0]}:${parts[1]}-:${parts[2]}"
+                else
+                    # Seguro por defecto: solo localhost, nunca 0.0.0.0
+                    fw+=",hostfwd=tcp:127.0.0.1:${parts[0]}-:${parts[1]}"
+                fi
             done
             ARGS+=("-netdev user,id=net0$fw")
             ARGS+=("-device virtio-net-pci,netdev=net0,mac=${META[MAC]}")
@@ -753,7 +836,7 @@ generate_vm_script() {
     local mon="$QMP_DIR/${name}-monitor.sock" qmp="$QMP_DIR/${name}-qmp.sock" i total
     ARGS+=("-monitor unix:\"$mon\",server,nowait")
     ARGS+=("-qmp unix:\"$qmp\",server,nowait")
-    ARGS+=("-vga std")
+    ARGS+=("-vga ${META[VGA]:-std}")
     ARGS+=('$DISPLAY_OPT')
 
     {
@@ -770,7 +853,7 @@ SNAPSHOT_OPT=""
 
 for arg in "\$@"; do
     case \$arg in
-        --vnc) DISPLAY_OPT="-vnc :1" ;;
+        --vnc) DISPLAY_OPT="-vnc 127.0.0.1:1" ;;
         --headless) DISPLAY_OPT="-display none" ;;
         --gui) DISPLAY_OPT="-display default" ;;
         --snapshot|--sandbox) SNAPSHOT_OPT="-snapshot" ;;
@@ -816,11 +899,11 @@ select_ram() {
     CHOICE=$(menu_fzf "1024 MB (1GB)\n2048 MB (2GB)\n4096 MB (4GB)\n8192 MB (8GB)\nPersonalizado..." \
         --prompt="Seleccione Memoria RAM: " \
         --preview='case {} in
-            *"1024"*) echo -e "1024 MB:\n - Distros muy ligeras, routers o sistemas CLI." ;;
-            *"2048"*) echo -e "2048 MB:\n - Estándar equilibrado para la mayoría de sistemas." ;;
-            *"4096"*) echo -e "4096 MB:\n - Recomendado para entornos gráficos completos." ;;
-            *"8192"*) echo -e "8192 MB:\n - Alto rendimiento o múltiples tareas." ;;
-            *) echo -e "Personalizado:\n - Introduce cualquier valor en MB." ;;
+            *"1024"*) echo -e "1 GB:\n - CLI, routers y sistemas muy ligeros. Poco para escritorio.\n - En laboratorio: appliances y máquinas vulnerables antiguas." ;;
+            *"2048"*) echo -e "2 GB:\n - Equilibrado para sistemas ligeros y laboratorio.\n - Suficiente para nmap/servicios y la mayoría de VMs de pentest." ;;
+            *"4096"*) echo -e "4 GB:\n - Recomendado para escritorios completos (XFCE, GNOME, Mint)." ;;
+            *"8192"*) echo -e "8 GB:\n - Desarrollo, edición pesada o varias VM a la vez.\n - No hace falta para escanear: se puede ajustar luego." ;;
+            *) echo -e "PERSONALIZADO:\n - Cualquier valor en MB. El host tiene memoria suficiente,\n  pero no asignes más de la necesaria si levantas varias VMs." ;;
         esac' --preview-window=right:50%:wrap)
     case "$CHOICE" in
         *"1024"*) echo "1024" ;; *"2048"*) echo "2048" ;;
@@ -835,11 +918,11 @@ select_cpus() {
     CHOICE=$(menu_fzf "1 CPU\n2 CPUs\n4 CPUs\n8 CPUs\nPersonalizado..." \
         --prompt="Seleccione vCPUs: " \
         --preview='case {} in
-            *"1 CPU"*) echo -e "1 vCPU:\n - Rendimiento básico para máquinas ligeras." ;;
-            *"2 CPUs"*) echo -e "2 vCPUs:\n - Configuración estándar rápida y eficiente." ;;
-            *"4 CPUs"*) echo -e "4 vCPUs:\n - Recomendado para tareas pesadas." ;;
-            *"8 CPUs"*) echo -e "8 vCPUs:\n - Máxima capacidad de cómputo." ;;
-            *) echo -e "Personalizado:\n - Introduce manualmente la cantidad." ;;
+            *"1 CPU"*) echo -e "1 vCPU:\n - Suficiente para servicios ligeros y laboratorio.\n - En TCG (emulación) es notablemente más lento." ;;
+            *"2 CPUs"*) echo -e "2 vCPUs:\n - Estándar recomendado: equilibrio para escritorio y lab.\n - El host tiene 8 núcleos; 2 por VM es un buen reparto." ;;
+            *"4 CPUs"*) echo -e "4 vCPUs:\n - Para compilar, escritorios pesados o varias tareas.\n - Mejor rendimiento si usas KVM (con TCG apenas ayuda)." ;;
+            *"8 CPUs"*) echo -e "8 vCPUs:\n - Máximo recomendable en este host (8 núcleos).\n - Solo para una VM a la vez: deja recursos para el host." ;;
+            *) echo -e "PERSONALIZADO:\n - Número de vCPUs. Evita superar los núcleos físicos." ;;
         esac' --preview-window=right:50%:wrap)
     case "$CHOICE" in
         *"1 CPU"*) echo "1" ;; *"2 CPUs"*) echo "2" ;;
@@ -854,11 +937,11 @@ select_disk_size() {
     CHOICE=$(menu_fzf "10 GB (Ligero)\n20 GB (Estándar)\n40 GB (Medio)\n80 GB (Grande)\nPersonalizado..." \
         --prompt="Seleccione Tamaño de Disco QCOW2: " \
         --preview='case {} in
-            *"10 GB"*) echo -e "10 GB:\n - Instalaciones mínimas." ;;
-            *"20 GB"*) echo -e "20 GB:\n - Suficiente para sistemas operativos comunes." ;;
-            *"40 GB"*) echo -e "40 GB:\n - Herramientas adicionales y capturas." ;;
-            *"80 GB"*) echo -e "80 GB:\n - Análisis forense o almacenamiento pesado." ;;
-            *) echo -e "Personalizado:\n - Ingresa un tamaño en GB." ;;
+            *"10 GB"*) echo -e "10 GB:\n - Instalaciones mínimas CLI / appliances." ;;
+            *"20 GB"*) echo -e "20 GB:\n - Suficiente para Linux de escritorio y laboratorio." ;;
+            *"40 GB"*) echo -e "40 GB:\n - Windows, herramientas de pentest y capturas PCAP." ;;
+            *"80 GB"*) echo -e "80 GB:\n - Análisis forense, dumps y almacenamiento pesado.\n - QCOW2 crece solo según se usa, no ocupa 80 GB al crear." ;;
+            *) echo -e "PERSONALIZADO:\n - Tamaño máximo del disco en GB." ;;
         esac' --preview-window=right:50%:wrap)
     case "$CHOICE" in
         *"10 GB"*) echo "10" ;; *"20 GB"*) echo "20" ;;
@@ -872,8 +955,8 @@ select_profile() {
     menu_fzf "General (Recomendado)\nLaboratorio / Pentest" \
         --prompt="Perfil de la VM: " \
         --preview='case {} in
-            *General*) echo -e "MODO GENERAL:\n - Instalar cualquier ISO (Linux/Windows) para uso normal.\n - Red NAT por defecto: internet sí, VM no expuesta al host ni a la LAN.\n - UEFI/TPM/VirtIO disponibles, expulsión del ISO tras instalar." ;;
-            *Laboratorio*) echo -e "MODO LABORATORIO (PENTEST):\n - Aislamiento en virbr0: las VMs se ven entre sí y tienen DHCP.\n - Sandbox (-snapshot), captura PCAP, memory dump y acceso SSH rápido.\n - BIOS por defecto para máquinas vulnerables antiguas." ;;
+            *General*) echo -e "MODO GENERAL (uso normal):\n - Instala cualquier ISO (Linux/Windows) como un equipo corriente.\n - Red NAT por defecto: la VM tiene internet, pero el host NO puede\n   escanearla salvo que reenvíes puertos (y entonces solo esos puertos).\n - UEFI/TPM/VirtIO disponibles; expulsa el ISO tras instalar.\n - Elige este perfil si quieres un desktop/servidor funcional." ;;
+            *Laboratorio*) echo -e "MODO LABORATORIO (PENTEST):\n - Red virbr0 aislada: DHCP, las VMs se ven entre sí y el host puede\n   alcanzarlas por IP -> puedes hacer nmap/SSH desde tu ordenador.\n - NO se exponen a tu LAN física (a menos que elijas 'Puente a LAN').\n - Sandbox (-snapshot), PCAP nativa, memory dump, QMP y SSH rápido.\n - BIOS por defecto, pensado para invitados vulnerables antiguos.\n - Es solo una etiqueta por VM: luego se puede cambiar." ;;
         esac' --preview-window=right:55%:wrap
 }
 
@@ -881,9 +964,9 @@ select_guest_os() {
     local default="$1" choice
     choice=$(menu_fzf "Linux\nWindows\nOtro" --prompt="Tipo de invitado: " \
         --preview='case {} in
-            Linux*) echo -e "Linux:\n - VirtIO recomendado, firmware BIOS o UEFI." ;;
-            Windows*) echo -e "Windows:\n - UEFI + TPM 2.0 para Windows 11; ISO de drivers VirtIO opcional." ;;
-            *) echo -e "Otro:\n - Configuración genérica; ajusta manualmente desde Editar Recursos." ;;
+            Linux*) echo -e "LINUX:\n - VirtIO recomendado (disco y red): más rendimiento.\n - BIOS o UEFI según la distro. Ideal para laboratorio.\n - Para SSH instala/arranca openssh-server en el invitado." ;;
+            Windows*) echo -e "WINDOWS:\n - UEFI + TPM 2.0 si es Windows 11.\n - Si eliges disco VirtIO necesitas los drivers (ISO virtio-win).\n - Para escanear desde el host, activa el servicio SSH/RDP." ;;
+            *) echo -e "OTRO:\n - Configuración genérica; ajusta después en Editar Recursos.\n - BIOS + IDE suelen ser la combinación más compatible." ;;
         esac' --preview-window=right:50%:wrap)
     case "$choice" in Linux*) echo linux ;; Windows*) echo windows ;; Otro*) echo other ;; *) echo "$default" ;; esac
 }
@@ -893,14 +976,14 @@ select_firmware() {
     if [[ "$default" == "uefi" ]]; then
         choice=$(menu_fzf "UEFI (OVMF)\nBIOS (Legacy)" --prompt="Firmware [UEFI]: " \
             --preview='case {} in
-                UEFI*) echo -e "UEFI (OVMF):\n - Necesario para Windows 11 y distros modernas con Secure Boot.\n - Guarda un archivo VARS por VM para conservar la configuración." ;;
-                BIOS*) echo -e "BIOS (Legacy):\n - Máxima compatibilidad con invitados antiguos y laboratorio." ;;
+                UEFI*) echo -e "UEFI (OVMF):\n - Necesario para Windows 11 y distros modernas con Secure Boot.\n - Guarda un archivo VARS por VM para conservar la configuración.\n - En pentest puede delatarte ante anti-VM (Secure Boot es virtual)." ;;
+                BIOS*) echo -e "BIOS (Legacy):\n - Máxima compatibilidad con invitados antiguos y máquinas\n  vulnerables de laboratorio (XP, Linux viejo, appliances)." ;;
             esac' --preview-window=right:50%:wrap)
     else
         choice=$(menu_fzf "BIOS (Legacy)\nUEFI (OVMF)" --prompt="Firmware [BIOS]: " \
             --preview='case {} in
-                BIOS*) echo -e "BIOS (Legacy):\n - Máxima compatibilidad con invitados antiguos." ;;
-                UEFI*) echo -e "UEFI (OVMF):\n - Necesario para Windows 11 y distros modernas." ;;
+                BIOS*) echo -e "BIOS (Legacy):\n - Recomendado en laboratorio: más compatible con sistemas\n  antiguos y vulnerable a exploits clásicos." ;;
+                UEFI*) echo -e "UEFI (OVMF):\n - Necesario para Windows 11 y distros modernas.\n - Con Secure Boot activo puede bloquear algunos exploits antiguos." ;;
             esac' --preview-window=right:50%:wrap)
     fi
     [[ "$choice" == *UEFI* ]] && echo uefi || echo bios
@@ -911,23 +994,99 @@ select_disk_ctrl() {
     if [[ "$default" == "virtio" ]]; then
         choice=$(menu_fzf "VirtIO (Rendimiento)\nIDE (Compatibilidad)" --prompt="Controladora de disco: " \
             --preview='case {} in
-                VirtIO*) echo -e "VirtIO:\n - Mejor rendimiento. Windows necesita los drivers VirtIO." ;;
-                IDE*) echo -e "IDE:\n - Compatibilidad universal, sin drivers adicionales." ;;
+                VirtIO*) echo -e "VIRTIO (recomendado en Linux):\n - Disco paravirtualizado: mucho más rápido, especialmente con KVM.\n - Windows necesita los drivers VirtIO para ver el disco." ;;
+                IDE*) echo -e "IDE (compatibilidad):\n - Funciona sin drivers en casi cualquier sistema, incluidos\n  invitados antiguos de laboratorio. Más lento que VirtIO." ;;
             esac' --preview-window=right:50%:wrap)
     else
         choice=$(menu_fzf "IDE (Compatibilidad)\nVirtIO (Rendimiento)" --prompt="Controladora de disco: " \
             --preview='case {} in
-                IDE*) echo -e "IDE:\n - Compatibilidad universal, sin drivers adicionales." ;;
-                VirtIO*) echo -e "VirtIO:\n - Mejor rendimiento. Windows necesita drivers." ;;
+                IDE*) echo -e "IDE (compatibilidad):\n - Funciona sin drivers en casi cualquier sistema, incluidos\n  invitados antiguos de laboratorio. Más lento que VirtIO." ;;
+                VirtIO*) echo -e "VIRTIO (recomendado en Linux):\n - Disco paravirtualizado: mucho más rápido, especialmente con KVM.\n - Windows necesita los drivers VirtIO para ver el disco." ;;
             esac' --preview-window=right:50%:wrap)
     fi
     [[ "$choice" == *VirtIO* ]] && echo virtio || echo ide
 }
 
+select_accel_mode() {
+    local default="$1" choice
+    choice=$(menu_fzf "Auto (KVM si está disponible)\nKVM (Rendimiento)\nTCG (Emulación / más sigiloso)" \
+        --prompt="Aceleración [${default}]: " \
+        --preview='case {} in
+            *Auto*) echo -e "AUTO:\n - Usa KVM cuando /dev/kvm es accesible; si no, TCG." ;;
+            *KVM*) echo -e "KVM:\n - Casi velocidad nativa. Expone la CPU del host y KVM al invitado." ;;
+            *TCG*) echo -e "TCG:\n - Emulación por software: muy lenta.\n - Útil para ocultar KVM o depurar el propio emulador." ;;
+        esac' --preview-window=right:55%:wrap)
+    case "$choice" in *KVM*) echo kvm ;; *TCG*) echo tcg ;; *) echo auto ;; esac
+}
+
+select_cpu_model() {
+    local default="$1" choice
+    choice=$(menu_fzf "Host (Rendimiento, expone CPU real)\nQEMU64 (Genérico / compatible / más sigiloso)" \
+        --prompt="Modelo de CPU [${default}]: " \
+        --preview='case {} in
+            *Host*) echo -e "HOST:\n - Todas las instrucciones del host. Mejor rendimiento." ;;
+            *QEMU64*) echo -e "QEMU64:\n - CPU genérica: más compatible con invitados antiguos\n   y menos pistas de virtualización (KVM sigue activo)." ;;
+        esac' --preview-window=right:55%:wrap)
+    case "$choice" in *Host*) echo host ;; *) echo qemu64 ;; esac
+}
+
+select_vga() {
+    local default="$1" choice
+    choice=$(menu_fzf "Std (Máxima compatibilidad)\nQXL (Spice / escritorios)\nVirtIO-GPU (Linux moderno)" \
+        --prompt="Gráficos VGA [${default}]: " \
+        --preview='case {} in
+            *Std*) echo -e "STD:\n - VGA estándar, sin drivers. La opción más segura." ;;
+            *QXL*) echo -e "QXL:\n - Mejor renderizado con Spice/VNC; requiere soporte en el invitado." ;;
+            *VirtIO*) echo -e "VIRTIO-GPU:\n - Recomendado en Linux moderno; puede requerir drivers." ;;
+        esac' --preview-window=right:55%:wrap)
+    case "$choice" in *QXL*) echo qxl ;; *VirtIO*) echo virtio ;; *) echo std ;; esac
+}
+
+hostfwd_help_text() {
+    cat <<'EOF'
+🔁 REENVÍO DE PUERTOS — solo tiene sentido en modo NAT
+
+  ¿PARA QUÉ SIRVE?
+  En NAT la VM tiene internet pero NO es alcanzable desde el host. Un reenvío
+  abre un puerto del host hacia la VM: ej. 2222:22 permite "ssh -p 2222 ..."
+  desde tu ordenador al servicio SSH de la VM.
+
+  FORMATO
+  PUERTO_HOST:PUERTO_INVITADO        -> 2222:22, 8080:80
+  IP:PUERTO_HOST:PUERTO_INVITADO     -> 0.0.0.0:8080:80 (avanzado)
+
+  SEGURIDAD (importante)
+  Por defecto QEMU enlaza el puerto en 0.0.0.0, es decir, CUALQUIER equipo
+  de tu LAN podría conectarse. qemu4me lo enlaza en 127.0.0.1: solo tu
+  ordenador. Usa la forma con IP solo si quieres exponerlo a tu red (0.0.0.0).
+
+  LIMITACIÓN PARA NMAP
+  Solo llegan los puertos reenviados: no puedes escanear libremente la VM.
+  Para nmap completo desde el host usa red Bridge (virbr0), no NAT.
+
+  SIN RED o BRIDGE: este ajuste no se aplica; la VM ya es alcanzable
+  desde el host por su IP de virbr0 (o no es alcanzable en "Sin red").
+EOF
+}
+
 ask_hostfwd() {
-    local hf
-    read -rp "--> Reenvío de puertos (host:guest, ej. 2222:22,8080:80; vacío = ninguno): " hf
-    NEW_HOSTFWD=$(echo "$hf" | tr -d '[:space:]')
+    local hf choice
+    choice=$(menu_fzf "Ninguno (recomendado)\nSSH local (2222:22)\nPersonalizado / avanzado" \
+        --prompt="Reenvío de puertos (NAT): " \
+        --preview='case {} in
+            *Ninguno*) echo -e "SIN REENVÍO:\n - La VM sale a internet pero el host no puede entrar.\n - No necesitas SSH: controla la VM por la ventana/VNC." ;;
+            *SSH*) echo -e "SSH LOCAL (2222:22):\n - ssh <usuario>@127.0.0.1 -p 2222\n - Enlazado SOLO a localhost: nadie de tu LAN lo ve." ;;
+            *) echo -e "PERSONALIZADO:\n - Formato: host:guest  (ej. 8080:80)\n - O IP:host:guest para elegir la interfaz (0.0.0.0 = exponer).\n - Varios separados por comas: 2222:22,8080:80" ;;
+        esac' --preview-window=right:60%:wrap)
+    case "$choice" in
+        *Ninguno*) NEW_HOSTFWD="" ;;
+        *SSH*)     NEW_HOSTFWD="2222:22" ;;
+        *)
+            hostfwd_help_text | sed 's/^/  /'
+            read -rp "--> Reenvío (host:guest o IP:host:guest, vacío = ninguno): " hf
+            NEW_HOSTFWD=$(echo "$hf" | tr -d '[:space:]')
+            ;;
+    esac
 }
 
 select_network_mode() {
@@ -935,10 +1094,10 @@ select_network_mode() {
     choice=$(menu_fzf "NAT (QEMU) - Internet sí, VM aislada\nBridge virbr0 (Laboratorio) - VMs se ven entre sí\nSin red - Aislamiento total\n⚠️ Puente a LAN física (Avanzado) - IP real, visible en tu red" \
         --prompt="Modo de red (actual: $default): " --ansi \
         --preview='case {} in
-            *"NAT ("*) echo -e "NAT (QEMU) — por defecto en modo GENERAL:\n · INTERNET: sí, a través del host.\n · HOST → VM: no, salvo reenvío de puertos (hostfwd).\n · VM ↔ VM: no (cada VM tiene su propio NAT).\n · RED FÍSICA: invisible. No requiere libvirt ni sudo." ;;
-            *Bridge*) echo -e "BRIDGE virbr0 — por defecto en LABORATORIO:\n · INTERNET: sí, vía NAT del host.\n · HOST → VM: sí (192.168.122.1) con DHCP automático.\n · VM ↔ VM: sí, mismo segmento aislado.\n · RED FÍSICA: no; el laboratorio no se expone a tu LAN." ;;
-            *"Sin red"*) echo -e "SIN RED (-net none):\n · INTERNET: no. HOST: no. OTRAS VMs: no.\n · Aislamiento total para análisis offline o malware." ;;
-            *"Puente a LAN"*) echo -e "⚠️ PUENTE A RED FÍSICA (AVANZADO):\n · INTERNET: sí, con IP real del router.\n · HOST → VM: sí. VM ↔ VM: sí. RED FÍSICA: visible para otros equipos.\n · Requiere sudo, puede cortar la red unos segundos y NO funciona en Wi-Fi.\n · Se pide confirmación y se guarda backup para restaurar el host." ;;
+            *"NAT ("*) echo -e "NAT (QEMU) — por defecto en GENERAL:\n · INTERNET: sí, a través del host.\n · HOST → VM: NO, salvo reenvío de puertos (solo esos puertos).\n · NMAP desde el host: NO puedes escanear la VM (ni su IP 10.0.2.15).\n · VM ↔ VM: no (cada VM tiene su propio NAT).\n · RED FÍSICA: invisible. No requiere libvirt ni sudo.\n · Úsalo para uso normal; para pentest elige Bridge." ;;
+            *Bridge*) echo -e "BRIDGE virbr0 — RECOMENDADO en LABORATORIO:\n · INTERNET: sí, vía NAT del host.\n · HOST → VM: SÍ, por su IP DHCP 192.168.122.x (host .1).\n · NMAP desde el host: SÍ -> nmap -sV <IP> y nmap 192.168.122.0/24.\n · VM ↔ VM: sí, mismo segmento aislado (atacante/víctima).\n · RED FÍSICA: NO; tu LAN no ve el laboratorio. Acceso seguro local.\n · Requiere libvirt/virbr0 (se prepara automáticamente)." ;;
+            *"Sin red"*) echo -e "SIN RED (-net none):\n · INTERNET: no. HOST: no. OTRAS VMs: no.\n · NMAP/SSH desde el host: imposible (no hay interfaz de red).\n · Aislamiento total: análisis offline o malware que no debe salir.\n · Para conectarte usarás solo la consola gráfica/VNC." ;;
+            *"Puente a LAN"*) echo -e "⚠️ PUENTE A RED FÍSICA (AVANZADO / NO RECOMENDADO):\n · INTERNET: sí, con IP real del router.\n · HOST → VM: sí. VM ↔ VM: sí. RED FÍSICA: VISIBLE para otros equipos.\n · NMAP: sí, pero tu VM también es escaneable desde la LAN.\n · Requiere sudo, corta la red unos segundos y NO funciona en Wi-Fi.\n · Se guarda backup en net-backup/ y se puede restaurar desde Configuración." ;;
         esac' --preview-window=right:55%:wrap)
     case "$choice" in
         *"NAT ("*) NET_MODE=nat; ask_hostfwd ;;
@@ -1078,11 +1237,11 @@ create_vm() {
     fi
 
     if [[ "$guest" == windows ]]; then
-        if confirm_action "--> ¿Habilitar TPM 2.0 (swtpm)? Necesario para Windows 11" "Sí"; then
+        if confirm_action "--> ¿Habilitar TPM 2.0 (swtpm)? Necesario para Windows 11" "Sí" "$(tpm_help_text)"; then
             ensure_optional_deps tpm
             command -v swtpm &>/dev/null && tpm="yes"
         fi
-    elif [[ "$profile" != lab ]] && confirm_action "--> ¿Habilitar TPM 2.0 (swtpm)?" "No"; then
+    elif [[ "$profile" != lab ]] && confirm_action "--> ¿Habilitar TPM 2.0 (swtpm)?" "No" "$(tpm_help_text)"; then
         ensure_optional_deps tpm
         command -v swtpm &>/dev/null && tpm="yes"
     fi
@@ -1102,18 +1261,19 @@ create_vm() {
     [[ "$profile" == lab ]] && def_net="bridge" || def_net="$DEFAULT_NETWORK"
     select_network_mode "$def_net" || { read -rp "Presiona Enter..."; return; }
 
-    net_display=$(menu_fzf "Default GTK/SDL GUI\nHeadless / Sin GUI\nVNC Server :1" \
+    net_display=$(menu_fzf "Default GTK/SDL GUI\nHeadless / Sin GUI\nVNC Server :1 (solo localhost)" \
         --prompt="Modo de pantalla: " \
         --preview='case {} in
-            *Default*) echo -e "Ventana gráfica nativa del sistema." ;;
-            *Headless*) echo -e "Sin GUI, en segundo plano." ;;
-            *VNC*) echo -e "Servidor VNC en el puerto 5901 (:1)." ;;
-        esac' --preview-window=right:50%:wrap)
+            *Default*) echo -e "VENTANA NATIVA (GTK/SDL):\n - Una ventana en tu escritorio. No expone ningún puerto.\n - La opción más cómoda para instalar el SO." ;;
+            *Headless*) echo -e "HEADLESS (-display none):\n - Sin ventana: interactúas por SSH desde el host.\n - Ideal para VMs de laboratorio ya instaladas (ahorra recursos).\n - Requiere red Bridge/NAT+reenvío y servidor SSH en el invitado." ;;
+            *VNC*) echo -e "VNC :1 -> 127.0.0.1:5901:\n - Consola gráfica accesible SOLO desde tu ordenador.\n - Sin contraseña: si lo expusieras, cualquiera podría entrar.\n - Conecta con: vncviewer 127.0.0.1:5901" ;;
+        esac' --preview-window=right:55%:wrap)
     case "$net_display" in
         *Headless*) net_display="none" ;; *VNC*) net_display="vnc" ;; *) net_display="default" ;;
     esac
 
     confirm_action "--> ¿Activar captura PCAP nativa?" "No" "$(pcap_help_text)" && pcap="yes"
+    warn_tcg
 
     META=(
         [NAME]="$name" [PROFILE]="$profile" [GUEST_OS]="$guest" [FIRMWARE]="$firmware"
@@ -1122,6 +1282,7 @@ create_vm() {
         [ISO_PATH]="$([[ "$image_attached" == yes ]] && echo "$iso" || echo "")"
         [ISO_ATTACHED]="$image_attached" [VIRTIO_ISO]="$virtio_iso" [DISPLAY]="$net_display"
         [RAM]="$ram" [CPUS]="$cpus" [DISK_SIZE]="${disk_size:-0}" [ACCEL]="$(detect_accel)"
+        [ACCEL_MODE]="auto" [CPU_MODEL]="host" [VGA]="std" [SSH_USER]="user"
         [CREATED]="$(date +%F)" [NOTES]="" [EXTRA_DISKS]="${IMPORT_EXTRA_DISKS:-}" [EXTRA_ISOS]=""
         [PCAP]="$pcap" [TAP_IFACE]="${NEW_TAP:-}"
     )
@@ -1260,6 +1421,7 @@ show_vm_header() {
     echo -e "  ├─ MAC: $mac | IP: ${VERDE}$ip${RESET}"
     echo -e "  ├─ RAM: ${META[RAM]} MB | vCPUs: ${META[CPUS]} | ISO: ${META[ISO_PATH]:-ninguna}"
     echo -e "  ├─ Tamaño disco: $disk_size | PCAP: ${META[PCAP]:-no}"
+    echo -e "  ├─ Acel: ${META[ACCEL_MODE]:-auto} | CPU: ${META[CPU_MODEL]:-host} | VGA: ${META[VGA]:-std} | SSH: ${META[SSH_USER]:-user}"
     echo -e "  └─ Monitor QEMU: $status_socket"
     echo -e "${AZUL_OSCURO}==========================================================${RESET}\n"
 }
@@ -1276,25 +1438,53 @@ memory_dump() {
 
 quick_access_menu() {
     local vm_name="$1" script_path="$VM_CONFIG_DIR/$1.sh" fwd_rules rule hport
-    local labels=() cmds=() idx CHOICE
+    local labels=() cmds=() idx CHOICE ssh_user net ip rule_list
     show_logo
     show_vm_header "$vm_name"
-    echo -e "${AMARILLO}--- Atajos y Acceso Rápido ---${RESET}\n"
+    echo -e "${AMARILLO}--- Atajos y Acceso Rápido (SSH / nmap) ---${RESET}\n"
     load_vm_meta "$vm_name" || return
+    ssh_user="${META[SSH_USER]:-user}"
+    net="${META[NETWORK]:-nat}"
     fwd_rules="${META[HOSTFWD]:-}"
     if [[ -n "$fwd_rules" ]]; then
         IFS=',' read -ra rule_list <<< "$fwd_rules"
         for rule in "${rule_list[@]}"; do
             [[ -z "$rule" ]] && continue
-            hport=$(echo "$rule" | cut -d: -f1)
-            labels+=("Copiar comando SSH (Puerto Host $hport)")
-            cmds+=("ssh user@127.0.0.1 -p $hport")
+            hport=$(awk -F: '{print $(NF-1)}' <<< "$rule")
+            labels+=("SSH al puerto reenviado $hport (localhost)")
+            cmds+=("ssh ${ssh_user}@127.0.0.1 -p $hport")
+            labels+=("nmap al puerto reenviado $hport (localhost)")
+            cmds+=("nmap -sV -p $hport 127.0.0.1")
         done
+    elif [[ "$net" == "nat" ]]; then
+        echo -e "${AMARILLO}[i] NAT sin reenvío: el host NO puede alcanzar la VM.${RESET}"
+        echo -e "${AMARILLO}    Para nmap libre desde el host, cambia la red a Bridge (virbr0).${RESET}\n"
+    fi
+    ip=$(get_vm_ip_address "${META[MAC]}" "$net")
+    if [[ "$net" == "bridge" || "$net" == "lan" ]] && [[ "$ip" != *"No detectada"* ]]; then
+        ip="${ip%% *}"
+        labels+=("nmap rápido a la VM ($ip)")
+        cmds+=("nmap -sV $ip")
+        labels+=("nmap completo a la VM ($ip)")
+        cmds+=("nmap -sV -sC $ip")
+        labels+=("SSH directo a la VM ($ip)")
+        cmds+=("ssh ${ssh_user}@$ip")
+    fi
+    if [[ "$net" == "bridge" ]]; then
+        labels+=("nmap a TODO el laboratorio (192.168.122.0/24)")
+        cmds+=("nmap -sV 192.168.122.0/24")
+    fi
+    if [[ "$net" == "none" ]]; then
+        echo -e "${AMARILLO}[i] Sin red: la VM está aislada; no hay comandos de red para copiar.${RESET}\n"
     fi
     labels+=("Copiar comando de ejecución directo")
     cmds+=("$script_path")
-    CHOICE=$(menu_fzf "$(printf "%s\n" "${labels[@]}")" --prompt="Selecciona acción: " \
-        --preview='echo -e "Copia la cadena exacta al portapapeles."' --preview-window=right:40%:wrap)
+    CHOICE=$(menu_fzf "$(printf "%s\n" "${labels[@]}")" --prompt="Comando a copiar: " \
+        --preview='case {} in
+            *SSH*) echo -e "SSH:\n - Necesita servidor SSH arrancado en el invitado.\n - Usa el usuario SSH configurado en Editar Recursos." ;;
+            *nmap*) echo -e "NMAP:\n - Se ejecuta en TU ordenador (host), no dentro de la VM.\n - -sV detecta versiones; -sC ejecuta scripts por defecto.\n - Solo Bridge/LAN permiten escanear la VM sin reenvíos." ;;
+            *ejecución*) echo -e "ARRANQUE DIRECTO:\n - Ruta al script .sh generado; se copia tal cual." ;;
+        esac' --preview-window=right:55%:wrap)
     [[ -z "$CHOICE" ]] && return
     for idx in "${!labels[@]}"; do
         if [[ "${labels[$idx]}" == "$CHOICE" ]]; then
@@ -1316,11 +1506,11 @@ qmp_control_menu() {
         echo -e "${AMARILLO}--- Control QEMU / Monitor ---${RESET}\n"
         CMD_CHOICE=$(menu_fzf "1. Pausar VM (stop)\n2. Reanudar VM (cont)\n3. Reiniciar (system_reset)\n4. Memory Dump\n5. Apagado limpio (system_powerdown)\n6. Consola Interactiva\n7. Volver" \
             --prompt="Comando: " --preview='case {} in
-                1*) echo -e "Pausar: detiene el procesador en tiempo real." ;;
-                2*) echo -e "Reanudar: restaura la ejecución." ;;
-                3*) echo -e "Reinicio duro del sistema guest." ;;
-                4*) echo -e "Volca la RAM a disco para análisis forense." ;;
-                5*) echo -e "Apagado ACPI limpio; espera a que se detenga antes de matar el proceso." ;;
+                1*) echo -e "PAUSAR (stop): congela la CPU. Útil antes de volcar memoria." ;;
+                2*) echo -e "REANUDAR (cont): continúa desde el estado pausado." ;;
+                3*) echo -e "REINICIO DURO (system_reset): como pulsar reset; NO guarda cambios." ;;
+                4*) echo -e "MEMORY DUMP (pmemsave): vuelca los primeros 256 MB de RAM.\n - Para Volatility; si la VM tiene más RAM, el volcado es parcial." ;;
+                5*) echo -e "APAGADO LIMPIO (system_powerdown): pide ACPI shutdown y espera 10 s.\n - Si no responde, el gestor mata el proceso (puede perder datos)." ;;
                 6*) echo -e "Consola directa sobre el socket del monitor." ;;
                 *) echo -e "Volver al menú anterior." ;;
             esac' --preview-window=right:50%:wrap)
@@ -1486,21 +1676,22 @@ attach_resources() {
 }
 
 edit_vm_resources() {
-    local vm_name="$1" action fw tpm ctrl ram cpus ans display old_net tap guest notes
+    local vm_name="$1" action fw tpm ctrl ram cpus ans display old_net tap guest notes mode vga ssh_user
     VM_NAME="$vm_name"
     while true; do
         show_logo
         show_vm_header "$vm_name"
         echo -e "${AMARILLO}--- Editar Recursos de '$vm_name' ---${RESET}\n"
-        action=$(menu_fzf "1. RAM y vCPUs\n2. Firmware / TPM / Controladora\n3. Red y reenvío de puertos\n4. Modo de pantalla\n5. Captura PCAP\n6. Invitado y notas\n7. Restaurar red del host (puente LAN)\n8. Volver" \
+        action=$(menu_fzf "1. RAM y vCPUs\n2. Firmware / TPM / Controladora / VGA\n3. Red y reenvío de puertos\n4. Modo de pantalla\n5. Captura PCAP\n6. Invitado y notas\n7. Restaurar red del host (puente LAN)\n8. Aceleración (KVM/TCG) y CPU\n9. Volver" \
             --prompt="Acción: " --preview='case {} in
                 1*) echo -e "Modifica memoria y CPUs; requiere reiniciar la VM." ;;
-                2*) echo -e "BIOS/UEFI, TPM 2.0 (swtpm) e IDE/VirtIO." ;;
+                2*) echo -e "BIOS/UEFI, TPM 2.0 (swtpm), IDE/VirtIO y VGA." ;;
                 3*) echo -e "NAT / virbr0 / sin red / puente a LAN, con consecuencias visibles." ;;
                 4*) echo -e "GUI, VNC (:1) o headless." ;;
                 5*) echo -e "Activa o desactiva el volcado PCAP del tráfico." ;;
                 6*) echo -e "Etiqueta del invitado y notas libres." ;;
                 7*) echo -e "Deshace un puente a red física y devuelve la IP al host." ;;
+                8*) echo -e "Auto/KVM/TCG y CPU host/qemu64. TCG oculta KVM pero es muy lento." ;;
                 *) echo -e "Volver." ;;
             esac' --preview-window=right:45%:wrap)
         case "$action" in
@@ -1514,7 +1705,7 @@ edit_vm_resources() {
                     ensure_optional_deps uefi
                     [[ -n "$OVMF_CODE_PATH" ]] && META[FIRMWARE]=uefi || { META[FIRMWARE]=bios; echo -e "${AMARILLO}[!] Sin OVMF: BIOS.${RESET}"; }
                 else META[FIRMWARE]=bios; fi
-                if confirm_action "--> ¿TPM 2.0 (swtpm)?" "$([[ "${META[TPM]}" == yes ]] && echo Sí || echo No)"; then
+                if confirm_action "--> ¿TPM 2.0 (swtpm)?" "$([[ "${META[TPM]}" == yes ]] && echo Sí || echo No)" "$(tpm_help_text)"; then
                     ensure_optional_deps tpm
                     META[TPM]=$(command -v swtpm &>/dev/null && echo yes || echo no)
                 else META[TPM]=no; fi
@@ -1524,6 +1715,8 @@ edit_vm_resources() {
                 if [[ "${META[GUEST_OS]}" == windows && "$ctrl" == virtio && -n "$VIRTIO_ISO_PATH" ]]; then
                     confirm_action "--> ¿Adjuntar ISO de drivers VirtIO?" "Sí" && META[VIRTIO_ISO]=yes || META[VIRTIO_ISO]=no
                 fi
+                vga=$(select_vga "${META[VGA]:-std}")
+                META[VGA]="$vga"
                 ;;
             3*)
                 old_net="${META[NETWORK]}"
@@ -1538,7 +1731,13 @@ edit_vm_resources() {
                 META[TAP_IFACE]="${NEW_TAP:-}"
                 ;;
             4*)
-                display=$(menu_fzf "Default GTK/SDL GUI\nHeadless / Sin GUI\nVNC Server :1" --prompt="Pantalla: ")
+                display=$(menu_fzf "Default GTK/SDL GUI\nHeadless / Sin GUI\nVNC Server :1 (solo localhost)" \
+                    --prompt="Pantalla: " \
+                    --preview='case {} in
+                        *Default*) echo -e "VENTANA NATIVA: cómoda para instalar; sin puertos expuestos." ;;
+                        *Headless*) echo -e "HEADLESS: sin ventana; úsalo con SSH (Bridge o NAT+reenvío)." ;;
+                        *VNC*) echo -e "VNC: 127.0.0.1:5901, solo local, sin contraseña." ;;
+                    esac' --preview-window=right:50%:wrap)
                 case "$display" in
                     *Headless*) META[DISPLAY]=none ;; *VNC*) META[DISPLAY]=vnc ;; *) META[DISPLAY]=default ;;
                 esac
@@ -1549,6 +1748,8 @@ edit_vm_resources() {
             6*)
                 guest=$(select_guest_os "${META[GUEST_OS]:-linux}")
                 [[ -n "$guest" ]] && META[GUEST_OS]="$guest"
+                read -rp "--> Usuario SSH del invitado [${META[SSH_USER]:-user}]: " ssh_user
+                [[ -n "$ssh_user" ]] && META[SSH_USER]="$ssh_user"
                 read -rp "--> Notas (una línea): " notes
                 META[NOTES]="$notes"
                 ;;
@@ -1556,7 +1757,17 @@ edit_vm_resources() {
                 restore_host_network "$vm_name"
                 load_vm_meta "$vm_name"
                 ;;
-            8*) break ;;
+            8*)
+                mode=$(select_accel_mode "${META[ACCEL_MODE]:-auto}")
+                META[ACCEL_MODE]="$mode"
+                if [[ "$mode" == "tcg" ]]; then
+                    META[CPU_MODEL]="qemu64"
+                else
+                    META[CPU_MODEL]="$(select_cpu_model "${META[CPU_MODEL]:-host}")"
+                fi
+                META[ACCEL]="$(detect_accel)"
+                ;;
+            9*) break ;;
         esac
         save_vm_meta
         generate_vm_script "$vm_name"
@@ -1573,13 +1784,13 @@ vm_lab_tools() {
         echo -e "${ROJO_BRILLANTE}--- Modo Laboratorio / Pentest: $vm_name ---${RESET}\n"
         action=$(menu_fzf "1. Arrancar en Sandbox (-snapshot)\n2. Activar / desactivar captura PCAP\n3. Memory Dump (forense)\n4. Acceso Rápido (SSH)\n5. Control QMP / Monitor\n6. Volver" \
             --prompt="Herramienta: " --preview='case {} in
-                1*) echo -e "Cambios en disco descartados al apagar." ;;
-                2*) echo -e "Captura PCAP nativa del tráfico de la VM." ;;
-                3*) echo -e "Vuelca la RAM a un archivo." ;;
-                4*) echo -e "Copia comandos SSH con el puerto reenviado." ;;
-                5*) echo -e "Pausa, reinicia, apaga y consola del monitor." ;;
+                1*) echo -e "SANDBOX (-snapshot):\n - Arranca con GUI y descarta TODOS los cambios de disco al apagar.\n - Ideal para malware: cada reinicio vuelve al estado limpio.\n - Ojo: si queda una ISO adjunta, seguirá arrancando de ella." ;;
+                2*) echo -e "CAPTURA PCAP:\n - filter-dump sobre la NIC virtual: tráfico VM<->host y VM<->VM.\n - Se guarda en captures/ y requiere reiniciar la VM.\n - Funciona igual con KVM o TCG." ;;
+                3*) echo -e "MEMORY DUMP:\n - pmemsave por el monitor: vuelca los primeros 256 MB de RAM.\n - Para análisis forense con Volatility; no captura toda la RAM\n   si la VM tiene más de 256 MB." ;;
+                4*) echo -e "ACCESO RÁPIDO (SSH / nmap):\n - Copia comandos para EJECUTAR EN TU HOST.\n - Bridge: ssh <usuario>@<IP> y nmap -sV <IP>.\n - NAT: SSH por puerto reenviado en 127.0.0.1; nmap limitado." ;;
+                5*) echo -e "CONTROL QMP:\n - Pausa/reanuda, reset, apagado ACPI limpio y consola.\n - No depende de la red: funciona por socket Unix local." ;;
                 *) echo -e "Volver." ;;
-            esac' --preview-window=right:45%:wrap)
+            esac' --preview-window=right:55%:wrap)
         case "$action" in
             1*) launch_vm "$vm_name" --snapshot --gui ;;
             2*)
@@ -1601,8 +1812,46 @@ select_vm() {
     vms=$(list_vms)
     [[ -n "$vms" ]] || { echo -e "${ROJO}[!] No hay VMs registradas.${RESET}"; read -rp "Presiona Enter..."; return 1; }
     menu_fzf "$vms" --prompt="Selecciona una VM: " \
-        --preview='vm={}; echo "VM: $vm"; if test -S "'"$QMP_DIR"'/"$vm"-monitor.sock"; then echo "Estado: ACTIVA"; else echo "Estado: INACTIVA"; fi; grep -E "^(PROFILE|GUEST_OS|NETWORK|ISO_ATTACHED)=" "'"$VM_CONFIG_DIR"'/"$vm".conf 2>/dev/null' \
-        --preview-window=right:40%:wrap
+        --preview='vm={}; echo "VM: $vm"; if test -S "'"$QMP_DIR"'/"$vm"-monitor.sock"; then echo "Estado: ACTIVA"; else echo "Estado: INACTIVA"; fi; grep -E "^(PROFILE|GUEST_OS|NETWORK|ISO_ATTACHED|ACCEL_MODE|CPU_MODEL|SSH_USER|HOSTFWD|RAM|CPUS)=" "'"$VM_CONFIG_DIR"'/"$vm".conf 2>/dev/null' \
+        --preview-window=right:50%:wrap
+}
+
+lab_network_help() {
+    cat <<'EOF'
+🌐 GUÍA DE RED Y ACCESO SEGURO DESDE EL HOST (para nmap / SSH)
+
+  RED BRIDGE virbr0  ← LA RECOMENDADA PARA LABORATORIO
+   · El host es 192.168.122.1; las VMs reciben IP DHCP 192.168.122.x.
+   · TÚ puedes escanear y conectarte: nmap -sV <IP>, ssh <usuario>@<IP>.
+   · Las VMs se ven entre sí: monta VM atacante + VM víctima.
+   · Tu LAN física NO ve el laboratorio (el tráfico sale por NAT del host).
+   · Cómo saber la IP: cabecera de la VM o "Acceso Rápido" (la detecta
+     por DHCP/ARP de virbr0). Si no aparece, espera unos segundos al DHCP.
+
+  NAT  ← uso normal, NO adecuado para escanear
+   · La VM tiene internet, pero el host no puede llegar a ella.
+   · Solo puedes abrir puertos concretos (hostfwd), enlazados a 127.0.0.1.
+   · nmap solo ve esos puertos reenviados, no la VM completa.
+
+  SIN RED
+   · Aislamiento total. Solo consola gráfica/VNC. Sin nmap ni SSH.
+
+  PUENTE A LAN FÍSICA  ← AVANZADO / RIESGO
+   · La VM obtiene IP real de tu router: tu LAN SÍ la ve y puede escanearla.
+   · Puede cortar la red del host unos segundos y no funciona en Wi-Fi.
+   · Usa "Restaurar red del host" en Configuración al terminar.
+
+  ACCESO A LA CONSOLA
+   · GUI: ventana local. VNC: 127.0.0.1:5901 (solo tu equipo, sin clave).
+   · Headless: sin ventana; combínalo con SSH sobre Bridge.
+
+  FLUJO TÍPICO
+   1) Crea VM de Laboratorio (Bridge, BIOS, MAC aleatoria).
+   2) Instala el SO y expulsa la ISO desde "Adjuntar / Expulsar ISO".
+   3) Arranca en Sandbox si vas a ejecutar malware.
+   4) Activa PCAP si quieres el tráfico en Wireshark.
+   5) Desde el host: "Acceso Rápido" copia nmap/SSH con la IP ya detectada.
+EOF
 }
 
 lab_menu() {
@@ -1611,19 +1860,21 @@ lab_menu() {
         show_logo
         echo -e "${ROJO_BRILLANTE}--- Modo Laboratorio / Pentest ---${RESET}\n"
         echo -e "${AMARILLO}Igual motor QEMU, pero con red virbr0 aislada y herramientas de análisis.${RESET}\n"
-        choice=$(menu_fzf "1. Crear VM de Laboratorio\n2. Arrancar VM en Sandbox\n3. Captura PCAP / Memory Dump / SSH\n4. Gestionar una VM (menú completo)\n5. Volver" \
+        choice=$(menu_fzf "1. Crear VM de Laboratorio\n2. Arrancar VM en Sandbox\n3. Captura PCAP / Memory Dump / SSH\n4. Gestionar una VM (menú completo)\n5. Guía: red y acceso seguro (nmap/SSH)\n6. Volver" \
             --prompt="Acción: " --preview='case {} in
-                1*) echo -e "Asistente con red virbr0, BIOS y MAC aleatoria por defecto." ;;
-                2*) echo -e "Los cambios en disco se descartan al apagar (-snapshot)." ;;
-                3*) echo -e "Herramientas forenses y de acceso sobre la VM elegida." ;;
-                4*) echo -e "Abre el menú completo de gestión de esa VM." ;;
+                1*) echo -e "CREAR VM DE LABORATORIO:\n - Asistente con virbr0, BIOS y MAC aleatoria.\n - Elige NAT/Bridge/Sin red/LAN en el paso de red (la guía explica cada una)." ;;
+                2*) echo -e "SANDBOX (-snapshot):\n - Arranca con GUI y descarta cambios de disco al apagar.\n - Perfecto para malware: cada arranque parte del estado limpio." ;;
+                3*) echo -e "HERRAMIENTAS DE LA VM:\n - PCAP, memory dump, SSH/nmap y control QMP.\n - Necesitas elegir la VM sobre la que trabajar." ;;
+                4*) echo -e "MENÚ COMPLETO DE LA VM:\n - Arrancar, editar recursos, ISO, snapshots, exportar, apagar..." ;;
+                5*) echo -e "GUÍA DE RED Y ACCESO:\n - Explica Bridge vs NAT vs Sin red vs LAN, y los comandos\n   nmap/SSH que se copian desde Acceso Rápido." ;;
                 *) echo -e "Volver al menú principal." ;;
-            esac' --preview-window=right:50%:wrap)
+            esac' --preview-window=right:55%:wrap)
         case "$choice" in
             1*) create_vm lab ;;
             2*) vm=$(select_vm) || continue; launch_vm "$vm" --snapshot --gui ;;
             3*) vm=$(select_vm) || continue; vm_lab_tools "$vm" ;;
             4*) vm=$(select_vm) || continue; manage_single_vm "$vm" ;;
+            5*) lab_network_help; read -rp "Presiona Enter..." ;;
             *) break ;;
         esac
     done
@@ -1743,16 +1994,16 @@ manage_single_vm() {
             --prompt="Acción [$selected_vm]: " \
             --preview='case {} in
                 *"GUI") echo -e "Arranca con ventana gráfica local." ;;
-                *Sandbox*) echo -e "Cambios en disco descartados al apagar (-snapshot)." ;;
-                *VNC*) echo -e "Conexión remota por VNC 5901." ;;
+                *Sandbox*) echo -e "SANDBOX (-snapshot): arranca con GUI y descarta los cambios de DISCO al apagar. Ideal para malware; reinicia en estado limpio." ;;
+                *VNC*) echo -e "VNC: consola en 127.0.0.1:5901 (solo tu ordenador). Conecta con vncviewer 127.0.0.1:5901." ;;
                 *Headless*) echo -e "Segundo plano sin GUI." ;;
                 *"Adjuntar / Expulsar ISO"*) echo -e "Expulsa la ISO tras instalar o adjunta otra." ;;
                 *"Adjuntar Discos"*) echo -e "Discos e ISOs adicionales." ;;
-                *"Editar Recursos"*) echo -e "Cambia RAM, CPU, red, firmware, TPM y pantalla." ;;
-                *"Acceso Rápido"*) echo -e "Copia comandos SSH/ejecución al portapapeles." ;;
+                *"Editar Recursos"*) echo -e "Cambia RAM/vCPUs, firmware, TPM, controladora, VGA, red, hostfwd, pantalla, PCAP, aceleración/CPU y usuario SSH." ;;
+                *"Acceso Rápido"*) echo -e "Copia comandos para TU host: SSH y nmap (con la IP detectada en Bridge/LAN) o por puerto reenviado en NAT." ;;
                 *"Control QMP"*) echo -e "Pausa, reinicio, dump y apagado limpio." ;;
                 *Snapshots*) echo -e "Puntos de restauración QCOW2." ;;
-                *"Modo Laboratorio"*) echo -e "Herramientas de pentest para esta VM." ;;
+                *"Modo Laboratorio"*) echo -e "Herramientas de pentest: Sandbox, PCAP, dump, SSH/nmap, QMP y guía de red." ;;
                 *Exportar*) echo -e "Genera un tar.gz con la VM y sus discos." ;;
                 *"Apagar (QMP"*) echo -e "Apagado ACPI limpio antes de matar el proceso." ;;
                 *Apagar*) echo -e "Detiene el proceso QEMU inmediatamente." ;;
