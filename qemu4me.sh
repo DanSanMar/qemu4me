@@ -388,8 +388,23 @@ ISO_SEARCH_DIRS=(
 find_images() {
     local exts="${1:-iso ova}" d e custom_dirs=() valid_dirs=() args=() first=1
     IFS=':' read -ra custom_dirs <<< "$ISO_DIRS_CUSTOM"
-    for d in "${ISO_SEARCH_DIRS[@]}" "${custom_dirs[@]}"; do
-        [[ -d "$d" ]] && valid_dirs+=("$d")
+    # REAL_HOME sale de SUDO_USER; con 'sudo -u' puede apuntar al home
+    # equivocado. Añadimos los mismos subdirectorios bajo $HOME (no $HOME
+    # entero, para no listar los discos de las VMs como imágenes).
+    local v dup alt
+    for d in "${ISO_SEARCH_DIRS[@]}"; do
+        [[ -d "$d" ]] || continue
+        valid_dirs+=("$d")
+        if [[ -n "${HOME:-}" && "$HOME" != "$REAL_HOME" && "$d" == "$REAL_HOME/"* ]]; then
+            alt="$HOME/${d#"$REAL_HOME/"}"
+            [[ -d "$alt" ]] && valid_dirs+=("$alt")
+        fi
+    done
+    for d in "${custom_dirs[@]}"; do
+        [[ -d "$d" ]] || continue
+        dup=0
+        for v in "${valid_dirs[@]}"; do [[ "$v" == "$d" ]] && dup=1; done
+        (( dup )) || valid_dirs+=("$d")
     done
     [ ${#valid_dirs[@]} -eq 0 ] && return 0
     for e in $exts; do
@@ -974,7 +989,7 @@ select_profile() {
     menu_fzf "General (Recomendado)\nLaboratorio / Pentest" \
         --prompt="Perfil de la VM: " \
         --preview='case {} in
-            *General*) echo -e "MODO GENERAL (uso normal):\n - Instala cualquier ISO (Linux/Windows) como un equipo corriente.\n - Red NAT por defecto: la VM tiene internet, pero el host NO puede\n   escanearla salvo que reenvíes puertos (y entonces solo esos puertos).\n - UEFI/TPM/VirtIO disponibles; expulsa el ISO tras instalar.\n - Elige este perfil si quieres un desktop/servidor funcional." ;;
+            *General*) echo -e "MODO GENERAL (uso normal):\n - Instala una ISO o importa un disco qcow2/img/raw/vmdk.\n - Red NAT por defecto: la VM tiene internet, pero el host NO puede\n   escanearla salvo que reenvíes puertos (y entonces solo esos puertos).\n - UEFI/TPM/VirtIO disponibles; expulsa el ISO tras instalar.\n - Elige este perfil si quieres un desktop/servidor funcional." ;;
             *Laboratorio*) echo -e "MODO LABORATORIO (PENTEST):\n - Red virbr0 aislada: DHCP, las VMs se ven entre sí y el host puede\n   alcanzarlas por IP -> puedes hacer nmap/SSH desde tu ordenador.\n - NO se exponen a tu LAN física (a menos que elijas \"Puente a LAN\").\n - Sandbox (-snapshot), PCAP nativa, memory dump, QMP y SSH rápido.\n - BIOS por defecto, pensado para invitados vulnerables antiguos.\n - Es solo una etiqueta por VM: luego se puede cambiar." ;;
         esac' --preview-window=right:55%:wrap
 }
@@ -983,28 +998,72 @@ select_guest_os() {
     local default="$1" choice
     choice=$(menu_fzf "Linux\nWindows\nOtro" --prompt="Tipo de invitado: " \
         --preview='case {} in
-            Linux*) echo -e "LINUX:\n - VirtIO recomendado (disco y red): más rendimiento.\n - BIOS o UEFI según la distro. Ideal para laboratorio.\n - Para SSH instala/arranca openssh-server en el invitado." ;;
-            Windows*) echo -e "WINDOWS:\n - UEFI + TPM 2.0 si es Windows 11.\n - Si eliges disco VirtIO necesitas los drivers (ISO virtio-win).\n - Para escanear desde el host, activa el servicio SSH/RDP." ;;
-            *) echo -e "OTRO:\n - Configuración genérica; ajusta después en Editar Recursos.\n - BIOS + IDE suelen ser la combinación más compatible." ;;
+            Linux*) echo -e "LINUX:\n - VirtIO recomendado (disco y red): más rendimiento.\n - UEFI para distros actuales; BIOS solo para Linux antiguo\n   o laboratorio. El siguiente paso explica cada firmware.\n - Para SSH instala/arranca openssh-server en el invitado." ;;
+            Windows*) echo -e "WINDOWS:\n - Windows 11: UEFI + TPM 2.0 obligatorios (se pregunta después).\n - Windows 7/XP: BIOS, y mejor disco IDE salvo drivers VirtIO.\n - Si eliges VirtIO necesitas los drivers (ISO virtio-win).\n - Para escanear desde el host, activa SSH/RDP en el invitado." ;;
+            *) echo -e "OTRO:\n - Configuración genérica; ajusta después en Editar Recursos.\n - BIOS + IDE suelen ser la combinación más compatible.\n - Si es un disco/OVA existente, conserva su firmware original." ;;
         esac' --preview-window=right:50%:wrap)
     case "$choice" in Linux*) echo linux ;; Windows*) echo windows ;; Otro*) echo other ;; *) echo "$default" ;; esac
 }
 
+firmware_help_text() {
+    cat <<'EOF'
+🔧 FIRMWARE: UEFI (OVMF) vs BIOS (Legacy)
+
+  REGLA DE ORO
+  El firmware debe coincidir con cómo se instaló el disco.
+   • Disco vacío + ISO: cualquiera sirve; el instalador deja el disco
+     preparado para ese firmware (UEFI -> GPT + ESP; BIOS -> MBR).
+   • Disco ya instalado (.qcow2 importado, OVA, clon): conserva el firmware
+     original. Cambiarlo puede dejar la VM sin arrancar (No bootable device).
+
+  UEFI (OVMF) — LA OPCIÓN NORMAL HOY
+   • Distros actuales (Fedora, Ubuntu 22.04+, Mint 21+, ...) y Windows 11.
+   • Obligatorio para Windows 11 (además TPM 2.0) y para Secure Boot.
+   • qemu4me guarda un VARS por VM en ~/.config/qemu4me/firmware/ con la
+     configuración UEFI (claves y orden de arranque).
+   • Si OVMF no está instalado, el asistente avisa y usa BIOS.
+
+  BIOS (Legacy) — COMPATIBILIDAD
+   • Windows XP/7, Linux antiguo, appliances OVA y pentest clásico.
+   • MBR, sin Secure Boot: lo más compatible con software y exploits viejos.
+   • Por eso el perfil Laboratorio propone BIOS por defecto.
+
+  ¿CUÁL ELIJO?
+   • ISO moderna -> UEFI.
+   • Windows 11 -> UEFI + TPM 2.0 (se pregunta después).
+   • Windows 7/XP o equipo antiguo -> BIOS.
+   • Disco existente -> el firmware con que se creó; si no lo sabes,
+     prueba UEFI y cambia a BIOS en Editar Recursos si no arranca.
+   • Laboratorio con invitados vulnerables -> BIOS.
+
+  NOTA
+  El controlador de disco (VirtIO/IDE) se elige en el paso siguiente y es
+  independiente del firmware.
+EOF
+}
+
 select_firmware() {
-    local default="$1" choice
+    local default="$1" context="${2:-}" choice preview_file rec preview
+    preview_file=$(mktemp -t qemu4me-fw-XXXXXX)
+    firmware_help_text > "$preview_file"
+    case "$context" in
+        disk) rec="IMPORTANDO DISCO: elige el firmware con que se instaló. UEFI si tiene ESP/GPT, BIOS si es MBR. Si no lo sabes, prueba UEFI y cambia a BIOS si no arranca." ;;
+        edit) rec="VM YA INSTALADA: cambiar el firmware puede impedir el arranque. Hazlo solo si sabes con qué firmware se instaló el disco." ;;
+        *)    if [[ "$default" == "uefi" ]]; then
+                  rec="RECOMENDADO AQUÍ: UEFI (perfil General / invitado moderno)."
+              else
+                  rec="RECOMENDADO AQUÍ: BIOS (perfil Laboratorio / invitado antiguo)."
+              fi ;;
+    esac
+    preview="case {} in *UEFI*) echo '>>> Resaltado: UEFI'; echo;; *BIOS*) echo '>>> Resaltado: BIOS Legacy'; echo;; esac; echo \"$rec\"; echo; cat \"$preview_file\""
     if [[ "$default" == "uefi" ]]; then
         choice=$(menu_fzf "UEFI (OVMF)\nBIOS (Legacy)" --prompt="Firmware [UEFI]: " \
-            --preview='case {} in
-                UEFI*) echo -e "UEFI (OVMF):\n - Necesario para Windows 11 y distros modernas con Secure Boot.\n - Guarda un archivo VARS por VM para conservar la configuración.\n - En pentest puede delatarte ante anti-VM (Secure Boot es virtual)." ;;
-                BIOS*) echo -e "BIOS (Legacy):\n - Máxima compatibilidad con invitados antiguos y máquinas\n  vulnerables de laboratorio (XP, Linux viejo, appliances)." ;;
-            esac' --preview-window=right:50%:wrap)
+            --height=65% --preview="$preview" --preview-window=right:58%:wrap)
     else
         choice=$(menu_fzf "BIOS (Legacy)\nUEFI (OVMF)" --prompt="Firmware [BIOS]: " \
-            --preview='case {} in
-                BIOS*) echo -e "BIOS (Legacy):\n - Recomendado en laboratorio: más compatible con sistemas\n  antiguos y vulnerable a exploits clásicos." ;;
-                UEFI*) echo -e "UEFI (OVMF):\n - Necesario para Windows 11 y distros modernas.\n - Con Secure Boot activo puede bloquear algunos exploits antiguos." ;;
-            esac' --preview-window=right:50%:wrap)
+            --height=65% --preview="$preview" --preview-window=right:58%:wrap)
     fi
+    rm -f "$preview_file"
     [[ "$choice" == *UEFI* ]] && echo uefi || echo bios
 }
 
@@ -1184,7 +1243,7 @@ start_and_report() {
 create_vm() {
     local profile="${1:-}" mode="${2:-iso}" preset="${3:-}" preset_iso="${4:-}"
     local raw name guest iso="" ram cpus disk_size="" firmware tpm="no" disk_ctrl
-    local virtio_iso="no" net_display pcap="no" image_attached="no" def_fw def_ctrl def_net req
+    local virtio_iso="no" net_display pcap="no" image_attached="no" def_fw def_ctrl def_net req fw_disk=""
     show_logo
     echo -e "${AMARILLO}--- Crear Máquina Virtual ---${RESET}\n"
 
@@ -1212,28 +1271,47 @@ create_vm() {
     case "$mode" in
         disk)
             [[ -f "$preset" ]] || { echo -e "${ROJO}[!] Imagen no encontrada.${RESET}"; read -rp "Presiona Enter..."; return; }
-            [[ "$preset" == "$VM_STORAGE_DIR/$name.qcow2" ]] || cp "$preset" "$VM_STORAGE_DIR/$name.qcow2"
+            [[ "$preset" == "$VM_STORAGE_DIR/$name.qcow2" ]] || cp -- "$preset" "$VM_STORAGE_DIR/$name.qcow2"
+            fw_disk="$VM_STORAGE_DIR/$name.qcow2"
             ;;
         ova)
             convert_ova "$preset" "$name" || { read -rp "Presiona Enter..."; return; }
+            fw_disk="${IMPORT_PRIMARY_DISK:-}"
             ;;
         *)
-            local disk_ready="no"
+            local disk_ready="no" imported=""
             if [[ -n "$preset_iso" ]]; then
                 iso="$preset_iso"
             else
-                iso=$(select_image "Selecciona ISO para instalar:" "iso ova" "yes")
+                iso=$(select_image "Selecciona ISO o disco para instalar:" "iso ova qcow2 img raw vmdk" "yes")
             fi
             [[ -n "$iso" ]] || { read -rp "Presiona Enter..."; return; }
-            if [[ "$iso" == "NONE" ]]; then
-                iso=""
-            elif [[ "$iso" == *.ova ]]; then
-                convert_ova "$iso" "$name" || { read -rp "Presiona Enter..."; return; }
-                iso=""
-                disk_ready="yes"
-            else
-                ISO_PATH="$iso"; image_attached="yes"
-            fi
+            case "$iso" in
+                *.qcow2|*.img|*.raw|*.vmdk)
+                    echo -e "${AZUL_BRILLANTE}[+] Importando disco: $(basename "$iso")${RESET}"
+                    req=$(stat -c %s "$iso" 2>/dev/null || echo 0)
+                    check_free_space "$VM_STORAGE_DIR" "$req" || { read -rp "Presiona Enter..."; return; }
+                    imported=$(prepare_disk_image "$iso") || {
+                        echo -e "${ROJO}[!] No se pudo importar el disco.${RESET}"
+                        read -rp "Presiona Enter..."; return
+                    }
+                    cp -- "$imported" "$VM_STORAGE_DIR/$name.qcow2" || {
+                        rm -rf "$(dirname "$imported")"
+                        echo -e "${ROJO}[!] No se pudo copiar el disco.${RESET}"
+                        read -rp "Presiona Enter..."; return
+                    }
+                    rm -rf "$(dirname "$imported")"
+                    fw_disk="$VM_STORAGE_DIR/$name.qcow2"
+                    iso=""; disk_ready="yes"
+                    ;;
+                *.ova)
+                    convert_ova "$iso" "$name" || { read -rp "Presiona Enter..."; return; }
+                    fw_disk="${IMPORT_PRIMARY_DISK:-}"
+                    iso=""; disk_ready="yes"
+                    ;;
+                NONE) iso="" ;;
+                *) ISO_PATH="$iso"; image_attached="yes" ;;
+            esac
             if [[ "$disk_ready" == "no" ]]; then
                 disk_size=$(select_disk_size)
                 req=$(( disk_size * 1073741824 ))
@@ -1251,7 +1329,18 @@ create_vm() {
     cpus=$(select_cpus)
 
     if [[ "$profile" == lab && "$guest" != windows ]]; then def_fw="bios"; else def_fw="$DEFAULT_FIRMWARE"; fi
-    firmware=$(select_firmware "$def_fw")
+    # En discos ya instalados el firmware viene marcado en la tabla de
+    # particiones: lo detectamos y lo aplicamos sin preguntar.
+    local fw_context="" detected_fw=""
+    [[ -n "$fw_disk" ]] && detected_fw=$(detect_disk_firmware "$fw_disk") || detected_fw=""
+    if [[ -n "$detected_fw" ]]; then
+        echo -e "${AZUL_BRILLANTE}[i] Firmware detectado en el disco: ${detected_fw^^} (tabla de particiones).${RESET}"
+        echo -e "${GRIS_CLARO}    Si no arranca, cámbialo en Editar Recursos → Firmware.${RESET}"
+        firmware="$detected_fw"
+    else
+        [[ -n "$fw_disk" ]] && fw_context="disk"
+        firmware=$(select_firmware "$def_fw" "$fw_context")
+    fi
     if [[ "$firmware" == "uefi" ]]; then
         ensure_optional_deps uefi
         if [[ -z "$OVMF_CODE_PATH" ]]; then
@@ -1323,6 +1412,48 @@ create_vm() {
 # ==============================================================================
 # Importación, clonación y bundles
 # ==============================================================================
+# Detecta el firmware con que se instaló un disco leyendo solo su primer MB.
+# Devuelve 'uefi' si hay GPT con partición ESP, 'bios' si es MBR.
+detect_disk_firmware() {
+    local image="$1" tmpdir head
+    command -v qemu-img >/dev/null 2>&1 || return 1
+    tmpdir=$(mktemp -d -p "$VM_STORAGE_DIR" .fwdetect-XXXXXX) || return 1
+    head="$tmpdir/head.bin"
+    if ! qemu-img dd -O raw if="$image" of="$head" bs=512 count=2048 >/dev/null 2>&1; then
+        rm -rf "$tmpdir"; return 1
+    fi
+    local fw=""
+    if grep -aq 'EFI PART' "$head"; then
+        # GUID de EFI System Partition: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+        if od -An -tx1 -j 1024 -N 16384 "$head" | tr -s ' ' | grep -qi '28 73 2a c1 1f f8 d2 11'; then
+            fw="uefi"
+        else
+            fw="uefi"   # GPT sin ESP: UEFI sigue siendo la apuesta segura
+        fi
+    else
+        fw="bios"       # MBR sin partición EFI
+    fi
+    rm -rf "$tmpdir"
+    [[ -n "$fw" ]] && { echo "$fw"; return 0; }
+    return 1
+}
+
+# Deja un QCOW2 listo en un temporal de VM_STORAGE_DIR e imprime su ruta.
+# Quien llama debe borrar el directorio: rm -rf "$(dirname "$target")".
+prepare_disk_image() {
+    local path="$1" tmpdir target
+    tmpdir=$(mktemp -d -p "$VM_STORAGE_DIR" .import-XXXXXX) || return 1
+    target="$tmpdir/disk.qcow2"
+    if [[ "$path" == *.qcow2 ]]; then
+        cp -- "$path" "$target" || { rm -rf "$tmpdir"; return 1; }
+    elif qemu-img convert -O qcow2 "$path" "$target"; then
+        :
+    else
+        rm -rf "$tmpdir"; return 1
+    fi
+    printf '%s\n' "$target"
+}
+
 import_image_menu() {
     local choice path raw name target
     show_logo
@@ -1335,21 +1466,18 @@ import_image_menu() {
         esac')
     case "$choice" in
         1*)
-            path=$(select_image "Selecciona imagen a importar:" "iso ova qcow2 img raw vmdk" "no")
+            path=$(select_image "Selecciona imagen a importar:" "ova qcow2 img raw vmdk" "no")
             [[ -z "$path" || "$path" == "NONE" ]] && return
             if [[ "$path" == *.ova ]]; then
                 create_vm general ova "$path"
             else
-                local tmpdir
-                tmpdir=$(mktemp -d -p "$VM_STORAGE_DIR" .import-XXXXXX)
-                target="$tmpdir/disk.qcow2"
                 echo -e "${AZUL_BRILLANTE}[+] Convirtiendo a QCOW2...${RESET}"
-                if [[ "$path" == *.qcow2 ]]; then cp "$path" "$target"
-                elif ! qemu-img convert -O qcow2 "$path" "$target"; then
-                    rm -rf "$tmpdir"; read -rp "Presiona Enter..."; return
-                fi
+                target=$(prepare_disk_image "$path") || {
+                    echo -e "${ROJO}[!] No se pudo importar la imagen.${RESET}"
+                    read -rp "Presiona Enter..."; return
+                }
                 create_vm general disk "$target"
-                rm -rf "$tmpdir"
+                rm -rf "$(dirname "$target")"
             fi
             ;;
         2*) import_bundle ;;
@@ -1724,7 +1852,7 @@ edit_vm_resources() {
                 META[RAM]="$ram"; META[CPUS]="$cpus"
                 ;;
             2*)
-                fw=$(select_firmware "${META[FIRMWARE]}")
+                fw=$(select_firmware "${META[FIRMWARE]}" edit)
                 if [[ "$fw" == "uefi" ]]; then
                     ensure_optional_deps uefi
                     [[ -n "$OVMF_CODE_PATH" ]] && META[FIRMWARE]=uefi || { META[FIRMWARE]=bios; echo -e "${AMARILLO}[!] Sin OVMF: BIOS.${RESET}"; }
@@ -1915,16 +2043,29 @@ iso_library_menu() {
         echo ""
         choice=$(menu_fzf "1. Ver imágenes y crear VM con una de ellas\n2. Añadir directorio de búsqueda\n3. Quitar directorio personalizado\n4. Volver" \
             --prompt="Acción: " --preview='case {} in
-                1*) echo -e "Lista .iso/.ova encontradas y abre el asistente con la elegida." ;;
+                1*) echo -e "Lista .iso/.ova/.qcow2/.img/.raw/.vmdk encontradas y abre el asistente." ;;
                 2*) echo -e "Añade una ruta a la configuración persistente." ;;
                 3*) echo -e "Elimina una ruta personalizada." ;;
                 *) echo -e "Volver." ;;
             esac' --preview-window=right:45%:wrap)
         case "$choice" in
             1*)
-                img=$(select_image "Selecciona imagen:" "iso ova" "no")
+                img=$(select_image "Selecciona imagen:" "iso ova qcow2 img raw vmdk" "no")
                 [[ -z "$img" || "$img" == "NONE" ]] && continue
-                create_vm general iso "" "$img"
+                case "$img" in
+                    *.ova) create_vm general ova "$img" ;;
+                    *.iso) create_vm general iso "" "$img" ;;
+                    *)
+                        echo -e "${AZUL_BRILLANTE}[+] Convirtiendo a QCOW2...${RESET}"
+                        local target
+                        target=$(prepare_disk_image "$img") || {
+                            echo -e "${ROJO}[!] No se pudo importar la imagen.${RESET}"
+                            read -rp "Presiona Enter..."; continue
+                        }
+                        create_vm general disk "$target"
+                        rm -rf "$(dirname "$target")"
+                        ;;
+                esac
                 ;;
             2*)
                 read -rp "--> Directorio a añadir: " d
@@ -2106,11 +2247,11 @@ main_menu() {
         )
         option=$(menu_fzf "$(printf "%s\n" "${options[@]}")" --ansi \
             --prompt="Selecciona una acción: " --preview='case {} in
-                1*) echo -e "CREAR VM:\n - Perfil General (NAT, UEFI/TPM) o Laboratorio (virbr0, sandbox).\n - Instala cualquier ISO de Linux o Windows." ;;
+                1*) echo -e "CREAR VM:\n - Perfil General (NAT, UEFI/TPM) o Laboratorio (virbr0, sandbox).\n - Instala una ISO o importa un disco QCOW2/IMG/RAW/VMDK.\n - El firmware se detecta solo en discos ya instalados." ;;
                 2*) echo -e "GESTIONAR VMs:\n - Arrancar, editar recursos, ISO, snapshots, exportar y borrar." ;;
                 3*) echo -e "CLONACIÓN RÁPIDA:\n - Disco enlazado copy-on-write con metadatos propios." ;;
                 4*) echo -e "IMPORTAR:\n - QCOW2/IMG/RAW/VMDK/OVA o bundle .tar.gz." ;;
-                5*) echo -e "BIBLIOTECA DE ISOs:\n - Lista, añade directorios y crea VMs desde una imagen." ;;
+                5*) echo -e "BIBLIOTECA DE IMÁGENES:\n - Lista ISO/OVA/QCOW2/IMG/RAW/VMDK y crea VMs desde una." ;;
                 6*) echo -e "MODO LABORATORIO:\n - Red aislada, sandbox, PCAP, memory dump y acceso SSH." ;;
                 7*) echo -e "CONFIGURACIÓN:\n - Rutas ISO, defaults, herramientas opcionales y red del host." ;;
                 8*) echo -e "Salir del gestor QEMU4ME." ;;
